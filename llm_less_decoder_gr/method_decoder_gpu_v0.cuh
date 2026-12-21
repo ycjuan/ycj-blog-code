@@ -10,16 +10,24 @@
 // kernel), and does the top-k entirely on the GPU with thrust::sort_by_key:
 //   - keys   = scores (one per (query, candidate code) pair)
 //   - values = flat index = query * S + codeIdx
-// sorted descending, and only the top W (key, value) pairs are copied back
-// to the host. The rest of the beam bookkeeping (building full Beam state
-// for the W survivors) stays on the host.
+// sorted descending.
+//
+// All beam state (the running embedding sum embSum, and the chosen-code
+// history) lives entirely on the GPU across layers -- not just the top-k
+// itself. Building the next layer's query (h + embSum) and updating
+// embSum/history for the W survivors both happen via small device kernels,
+// indexed by the (parentBeamIdx, codeIdx) pairs decoded from the sorted
+// flat index -- no host round-trip, no host-side Beam bookkeeping during
+// the layer loop. The only real host<->device traffic per decode() call is:
+//   - H2D: h (D floats), once.
+//   - D2H: final scores + code-index history (W * (T+1) numbers), once.
 //
 // Implemented as a class so that one-time setup -- uploading the embedding
 // table and allocating all device buffers -- happens once in the
 // constructor, not on every decode() call (and so it's not counted in
 // decode()'s timing). decode() itself does no cudaMalloc/cudaFree; it only
-// does memcpys, the gemm, and the sort, reusing the buffers sized at
-// construction time for the worst case (numQueries == maxW).
+// does memcpys, kernel launches, the gemm, and the sort, reusing the buffers
+// sized at construction time for the worst case (numQueries == maxW).
 //
 // (Batching across requests is a planned future improvement; see
 // README.md.)
@@ -38,7 +46,7 @@
 #include <thrust/sort.h>
 #include <thrust/transform.h>
 
-#include "method_decoder_cpu.cuh" // reuses Beam, Candidate, buildBeam, getEmb
+#include "method_decoder_cpu.cuh" // reuses Beam (for the final returned result only)
 #include "util.cuh"
 
 namespace llm_less_decoder_gr
@@ -53,6 +61,71 @@ namespace llm_less_decoder_gr
         }                                                                                                              \
     }
 
+// query[w * D + d] = h[d] + embSum[w * D + d], for w in [0, numQueries).
+__global__ void kn_buildQuery(const float* d_h, const float* d_embSum, int numQueries, int D, float* d_query)
+{
+    int d = blockIdx.x * blockDim.x + threadIdx.x;
+    int w = blockIdx.y * blockDim.y + threadIdx.y;
+    if (d < D && w < numQueries)
+    {
+        d_query[static_cast<size_t>(w) * D + d] = d_h[d] + d_embSum[static_cast<size_t>(w) * D + d];
+    }
+}
+
+// Decodes each of the top numToKeep flat indices (q * S + codeIdx) into
+// (parentBeamIdx, codeIdx) pairs.
+__global__ void kn_decodeFlatIndex(const int* d_flatIndex, int numToKeep, int S, int* d_parentBeamIdx, int* d_codeIdx)
+{
+    int w = blockIdx.x * blockDim.x + threadIdx.x;
+    if (w < numToKeep)
+    {
+        int idx            = d_flatIndex[w];
+        d_parentBeamIdx[w] = idx / S;
+        d_codeIdx[w]       = idx % S;
+    }
+}
+
+// embSumNext[w] = embSumPrev[parentBeamIdx[w]] + embLayer[codeIdx[w]], for w in [0, numToKeep).
+__global__ void kn_gatherEmbSum(const int*   d_parentBeamIdx,
+                                 const int*   d_codeIdx,
+                                 const float* d_embSumPrev,
+                                 const float* d_embLayer,
+                                 int          numToKeep,
+                                 int          D,
+                                 float*       d_embSumNext)
+{
+    int d = blockIdx.x * blockDim.x + threadIdx.x;
+    int w = blockIdx.y * blockDim.y + threadIdx.y;
+    if (d < D && w < numToKeep)
+    {
+        int parent = d_parentBeamIdx[w];
+        int code   = d_codeIdx[w];
+        d_embSumNext[static_cast<size_t>(w) * D + d] =
+            d_embSumPrev[static_cast<size_t>(parent) * D + d] + d_embLayer[static_cast<size_t>(code) * D + d];
+    }
+}
+
+// histNext[w] = histPrev[parentBeamIdx[w]][0 .. layer) followed by codeIdx[w] at index `layer`.
+__global__ void kn_gatherHistory(const int* d_parentBeamIdx,
+                                  const int* d_codeIdx,
+                                  const int* d_histPrev,
+                                  int        numToKeep,
+                                  int        T,
+                                  int        layer,
+                                  int*       d_histNext)
+{
+    int w = blockIdx.x * blockDim.x + threadIdx.x;
+    if (w < numToKeep)
+    {
+        int parent = d_parentBeamIdx[w];
+        for (int i = 0; i < layer; i++)
+        {
+            d_histNext[static_cast<size_t>(w) * T + i] = d_histPrev[static_cast<size_t>(parent) * T + i];
+        }
+        d_histNext[static_cast<size_t>(w) * T + layer] = d_codeIdx[w];
+    }
+}
+
 class GpuDecoderV0
 {
 public:
@@ -60,29 +133,33 @@ public:
     // sized for the worst case (numQueries == maxW). This is the only place
     // that does cudaMalloc -- decode() calls are malloc-free.
     GpuDecoderV0(const std::vector<float>& v_emb, int S, int T, int D, int maxW)
-        : v_emb_(v_emb)
-        , S_(S)
+        : S_(S)
         , T_(T)
         , D_(D)
         , maxW_(maxW)
     {
-        assert(static_cast<int>(v_emb_.size()) == S_ * T_ * D_);
+        assert(static_cast<int>(v_emb.size()) == S_ * T_ * D_);
 
         const size_t maxNumQueries = static_cast<size_t>(maxW_); // layer 0 only needs 1, but allocate for the max
         const size_t maxN          = maxNumQueries * S_;         // max (query, candidate) pairs in one layer
 
-        CHECK_CUDA(cudaMalloc(&d_emb_, v_emb_.size() * sizeof(float)));
-        CHECK_CUDA(cudaMemcpy(d_emb_, v_emb_.data(), v_emb_.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMalloc(&d_emb_, v_emb.size() * sizeof(float)));
+        CHECK_CUDA(cudaMemcpy(d_emb_, v_emb.data(), v_emb.size() * sizeof(float), cudaMemcpyHostToDevice));
 
+        CHECK_CUDA(cudaMalloc(&d_h_, D_ * sizeof(float)));
         CHECK_CUDA(cudaMalloc(&d_query_, maxNumQueries * D_ * sizeof(float)));
         CHECK_CUDA(cudaMalloc(&d_prevScore_, maxNumQueries * sizeof(float)));
         CHECK_CUDA(cudaMalloc(&d_score_, maxN * sizeof(float)));
         CHECK_CUDA(cudaMalloc(&d_index_, maxN * sizeof(int)));
+        CHECK_CUDA(cudaMalloc(&d_parentBeamIdx_, maxNumQueries * sizeof(int)));
+        CHECK_CUDA(cudaMalloc(&d_codeIdx_, maxNumQueries * sizeof(int)));
+        CHECK_CUDA(cudaMalloc(&d_embSumA_, maxNumQueries * D_ * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_embSumB_, maxNumQueries * D_ * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_histA_, maxNumQueries * T_ * sizeof(int)));
+        CHECK_CUDA(cudaMalloc(&d_histB_, maxNumQueries * T_ * sizeof(int)));
 
-        v_query_.resize(maxNumQueries * D_);
-        v_prevScore_.resize(maxNumQueries);
         v_topScore_.resize(maxNumQueries);
-        v_topIndex_.resize(maxNumQueries);
+        v_hist_.resize(maxNumQueries * T_);
 
         CHECK_CUBLAS(cublasCreate(&cublasHandle_));
 
@@ -97,10 +174,17 @@ public:
         cublasDestroy(cublasHandle_);
         thrustAllocator_.free();
         cudaFree(d_emb_);
+        cudaFree(d_h_);
         cudaFree(d_query_);
         cudaFree(d_prevScore_);
         cudaFree(d_score_);
         cudaFree(d_index_);
+        cudaFree(d_parentBeamIdx_);
+        cudaFree(d_codeIdx_);
+        cudaFree(d_embSumA_);
+        cudaFree(d_embSumB_);
+        cudaFree(d_histA_);
+        cudaFree(d_histB_);
     }
 
     GpuDecoderV0(const GpuDecoderV0&)            = delete;
@@ -108,7 +192,8 @@ public:
 
     // Runs the full T-layer beam search decode for a single request (single
     // h). No cudaMalloc/cudaFree happens in here -- all buffers were
-    // allocated in the constructor.
+    // allocated in the constructor. All beam state (embSum, code-index
+    // history) stays on the device across layers.
     //
     // If printBreakdown is true, prints a breakdown of time spent in each
     // segment, accumulated across all T layers. Each GPU segment is
@@ -119,47 +204,42 @@ public:
         assert(static_cast<int>(h.size()) == D_);
         assert(W <= maxW_);
 
-        int                S = S_, D = D_;
-        std::vector<Beam>& v_beam = v_beamScratch_;
-        v_beam.clear();
+        int S = S_, D = D_;
 
-        float msBuildQuery = 0.f, msH2DQuery = 0.f, msGemm = 0.f, msPrevScoreH2D = 0.f, msSequenceTransform = 0.f,
-              msSort = 0.f, msD2DTop = 0.f, msBuildBeam = 0.f;
+        float msH2D = 0.f, msBuildQuery = 0.f, msGemm = 0.f, msSequenceTransform = 0.f, msSort = 0.f,
+              msDecodeIdx = 0.f, msGather = 0.f, msD2H = 0.f;
         Timer timer;
+
+        // h is uploaded once per decode() call (not once per layer).
+        timer.tic();
+        CHECK_CUDA(cudaMemcpy(d_h_, h.data(), D * sizeof(float), cudaMemcpyHostToDevice));
+        // embSum of the (virtual) empty beam at layer 0 is all zeros; only
+        // row 0 is ever read (every layer-0 candidate's parentBeamIdx is 0,
+        // since N == S at layer 0).
+        CHECK_CUDA(cudaMemset(d_embSumA_, 0, D * sizeof(float)));
+        CHECK_CUDA(cudaDeviceSynchronize());
+        msH2D += timer.tocMs();
+
+        float* d_embSumCur  = d_embSumA_;
+        float* d_embSumNext = d_embSumB_;
+        int*   d_histCur    = d_histA_;
+        int*   d_histNext   = d_histB_;
+
+        int numToKeep = 1; // number of surviving beams after the previous layer (1 virtual beam before layer 0)
 
         for (int layer = 0; layer < T_; layer++)
         {
-            const float* embMatrixHost = v_emb_.data() + static_cast<size_t>(layer) * S * D;
-            const float* d_embLayer    = d_emb_ + static_cast<size_t>(layer) * S * D;
-            int          numQueries    = (layer == 0) ? 1 : static_cast<int>(v_beam.size());
-            size_t       N             = static_cast<size_t>(numQueries) * S;
+            const float* d_embLayer = d_emb_ + static_cast<size_t>(layer) * S * D;
+            int          numQueries = numToKeep;
+            size_t       N          = static_cast<size_t>(numQueries) * S;
 
-            // Build the [numQueries x D] query matrix on the host: query = h + embSum.
+            // Build the [numQueries x D] query matrix on the device: query = h + embSum.
             timer.tic();
-            if (layer == 0)
-            {
-                std::copy(h.begin(), h.end(), v_query_.begin());
-            }
-            else
-            {
-                for (int q = 0; q < numQueries; q++)
-                {
-                    const Beam& beam = v_beam[q];
-                    for (int d = 0; d < D; d++)
-                    {
-                        v_query_[static_cast<size_t>(q) * D + d] = h[d] + beam.v_embSum[d];
-                    }
-                }
-            }
-            msBuildQuery += timer.tocMs();
-
-            timer.tic();
-            CHECK_CUDA(cudaMemcpy(d_query_,
-                                  v_query_.data(),
-                                  static_cast<size_t>(numQueries) * D * sizeof(float),
-                                  cudaMemcpyHostToDevice));
+            dim3 blockQ(32, 8);
+            dim3 gridQ((D + blockQ.x - 1) / blockQ.x, (numQueries + blockQ.y - 1) / blockQ.y);
+            kn_buildQuery<<<gridQ, blockQ>>>(d_h_, d_embSumCur, numQueries, D, d_query_);
             CHECK_CUDA(cudaDeviceSynchronize());
-            msH2DQuery += timer.tocMs();
+            msBuildQuery += timer.tocMs();
 
             // d_score_ (row-major [numQueries x S]) = d_query_ (row-major
             // [numQueries x D]) * d_embLayer (row-major [S x D])^T.
@@ -194,19 +274,9 @@ public:
             msGemm += timer.tocMs();
 
             // Turn per-(query, code) raw match scores into cumulative beam
-            // scores (add each query's running beam.score), and fill
-            // d_index_ with the flat index q * S + x, all in one pass on
-            // the GPU.
-            timer.tic();
-            for (int q = 0; q < numQueries; q++)
-            {
-                v_prevScore_[q] = (layer == 0) ? 0.f : v_beam[q].score;
-            }
-            CHECK_CUDA(
-                cudaMemcpy(d_prevScore_, v_prevScore_.data(), numQueries * sizeof(float), cudaMemcpyHostToDevice));
-            CHECK_CUDA(cudaDeviceSynchronize());
-            msPrevScoreH2D += timer.tocMs();
-
+            // scores (add each query's running beam score, held in
+            // d_prevScore_, zero for the virtual layer-0 beam), and fill
+            // d_index_ with the flat index q * S + x, all on the GPU.
             timer.tic();
             float* d_prevScore = d_prevScore_;
             thrust::sequence(thrust::cuda::par(thrustAllocator_), d_index_, d_index_ + N);
@@ -218,7 +288,7 @@ public:
                               [=] __device__(size_t flatIdx, float raw)
                               {
                                   int q = static_cast<int>(flatIdx / S);
-                                  return raw + d_prevScore[q];
+                                  return raw + (layer == 0 ? 0.f : d_prevScore[q]);
                               });
             CHECK_CUDA(cudaDeviceSynchronize());
             msSequenceTransform += timer.tocMs();
@@ -232,60 +302,99 @@ public:
             CHECK_CUDA(cudaDeviceSynchronize());
             msSort += timer.tocMs();
 
-            timer.tic();
-            int numToKeep = std::min(static_cast<int>(N), W);
-            CHECK_CUDA(cudaMemcpy(v_topScore_.data(), d_score_, numToKeep * sizeof(float), cudaMemcpyDeviceToHost));
-            CHECK_CUDA(cudaMemcpy(v_topIndex_.data(), d_index_, numToKeep * sizeof(int), cudaMemcpyDeviceToHost));
-            msD2DTop += timer.tocMs();
+            numToKeep = std::min(static_cast<int>(N), W);
 
+            // Decode the top numToKeep flat indices into (parentBeamIdx,
+            // codeIdx) pairs, and stash this layer's top scores as the next
+            // layer's running beam scores -- all on the device.
             timer.tic();
-            std::vector<Beam> v_nextBeam;
-            v_nextBeam.reserve(numToKeep);
-            for (int i = 0; i < numToKeep; i++)
-            {
-                int       flatIdx = v_topIndex_[i];
-                Candidate cand;
-                cand.parentBeamIdx = (layer == 0) ? -1 : flatIdx / S;
-                cand.codeIdx       = flatIdx % S;
-                cand.score         = v_topScore_[i];
+            dim3 block1D(256);
+            dim3 grid1D((numToKeep + block1D.x - 1) / block1D.x);
+            kn_decodeFlatIndex<<<grid1D, block1D>>>(d_index_, numToKeep, S, d_parentBeamIdx_, d_codeIdx_);
+            CHECK_CUDA(cudaMemcpy(d_prevScore_, d_score_, numToKeep * sizeof(float), cudaMemcpyDeviceToDevice));
+            CHECK_CUDA(cudaDeviceSynchronize());
+            msDecodeIdx += timer.tocMs();
 
-                const float* emb = embMatrixHost + static_cast<size_t>(cand.codeIdx) * D;
-                v_nextBeam.push_back(buildBeam(v_beam, cand, emb, D));
-            }
-            v_beam = std::move(v_nextBeam);
-            msBuildBeam += timer.tocMs();
+            // Update embSum and the code-index history for the numToKeep
+            // survivors directly from the embedding table -- no host
+            // round-trip.
+            timer.tic();
+            dim3 blockG(32, 8);
+            dim3 gridG((D + blockG.x - 1) / blockG.x, (numToKeep + blockG.y - 1) / blockG.y);
+            kn_gatherEmbSum<<<gridG, blockG>>>(
+                d_parentBeamIdx_, d_codeIdx_, d_embSumCur, d_embLayer, numToKeep, D, d_embSumNext);
+            kn_gatherHistory<<<grid1D, block1D>>>(
+                d_parentBeamIdx_, d_codeIdx_, d_histCur, numToKeep, T_, layer, d_histNext);
+            CHECK_CUDA(cudaDeviceSynchronize());
+            msGather += timer.tocMs();
+
+            std::swap(d_embSumCur, d_embSumNext);
+            std::swap(d_histCur, d_histNext);
+        }
+
+        // Only now (once, not per layer) do we pull the final result back
+        // to the host: scores and code-index history for the W survivors.
+        timer.tic();
+        v_topScore_.resize(numToKeep);
+        v_hist_.resize(static_cast<size_t>(numToKeep) * T_);
+        CHECK_CUDA(cudaMemcpy(v_topScore_.data(), d_prevScore_, numToKeep * sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(v_hist_.data(),
+                              d_histCur,
+                              static_cast<size_t>(numToKeep) * T_ * sizeof(int),
+                              cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaDeviceSynchronize());
+        msD2H += timer.tocMs();
+
+        std::vector<Beam>& v_beam = v_beamScratch_;
+        v_beam.clear();
+        v_beam.reserve(numToKeep);
+        for (int i = 0; i < numToKeep; i++)
+        {
+            Beam beam;
+            beam.score = v_topScore_[i];
+            beam.v_codeIdx.assign(v_hist_.begin() + static_cast<size_t>(i) * T_,
+                                   v_hist_.begin() + static_cast<size_t>(i) * T_ + T_);
+            // v_embSum is intentionally left empty: it stays entirely on the
+            // device during decode() and nothing downstream (scoring
+            // checks, printing) needs it on the host.
+            v_beam.push_back(std::move(beam));
         }
 
         if (printBreakdown)
         {
-            std::cout << "  decode() breakdown (summed over " << T_ << " layers):" << std::endl;
+            std::cout << "  decode() breakdown (summed over " << T_ << " layers, except H2D(h)/D2H(result)):"
+                      << std::endl;
+            std::cout << "    H2D(h)+memset      : " << msH2D << " ms" << std::endl;
             std::cout << "    buildQuery         : " << msBuildQuery << " ms" << std::endl;
-            std::cout << "    H2D(query)         : " << msH2DQuery << " ms" << std::endl;
             std::cout << "    gemm               : " << msGemm << " ms" << std::endl;
-            std::cout << "    H2D(prevScore)     : " << msPrevScoreH2D << " ms" << std::endl;
             std::cout << "    sequence+transform : " << msSequenceTransform << " ms" << std::endl;
             std::cout << "    sort               : " << msSort << " ms" << std::endl;
-            std::cout << "    D2H(top)           : " << msD2DTop << " ms" << std::endl;
-            std::cout << "    buildBeam          : " << msBuildBeam << " ms" << std::endl;
+            std::cout << "    decodeIdx+prevScore: " << msDecodeIdx << " ms" << std::endl;
+            std::cout << "    gather(embSum/hist): " << msGather << " ms" << std::endl;
+            std::cout << "    D2H(result)        : " << msD2H << " ms" << std::endl;
         }
 
         return v_beam;
     }
 
 private:
-    std::vector<float> v_emb_;
-    int                S_, T_, D_, maxW_;
+    int S_, T_, D_, maxW_;
 
-    float* d_emb_       = nullptr;
-    float* d_query_     = nullptr;
-    float* d_prevScore_ = nullptr;
-    float* d_score_     = nullptr;
-    int*   d_index_     = nullptr;
+    float* d_emb_           = nullptr;
+    float* d_h_             = nullptr;
+    float* d_query_         = nullptr;
+    float* d_prevScore_     = nullptr;
+    float* d_score_         = nullptr;
+    int*   d_index_         = nullptr;
+    int*   d_parentBeamIdx_ = nullptr;
+    int*   d_codeIdx_       = nullptr;
+    float* d_embSumA_       = nullptr;
+    float* d_embSumB_       = nullptr;
+    int*   d_histA_         = nullptr;
+    int*   d_histB_         = nullptr;
 
-    std::vector<float> v_query_;
-    std::vector<float> v_prevScore_;
     std::vector<float> v_topScore_;
-    std::vector<int>   v_topIndex_;
+    std::vector<int>   v_hist_;
     std::vector<Beam>  v_beamScratch_;
 
     cublasHandle_t        cublasHandle_;
