@@ -2,14 +2,14 @@
 
 // -----------------------------------------------------------------------------
 // Brute-force reference scorer, used purely as a correctness oracle for
-// decodeCpu (see decoder_cpu.cuh). Enumerates all S^T semantic IDs and scores
+// decodeCpu (see method_decoder_cpu.cuh). Enumerates all S^T semantic IDs and scores
 // each one directly from scratch (no incremental reuse, no beam pruning).
 // -----------------------------------------------------------------------------
 
 #include <algorithm>
 #include <vector>
 
-#include "decoder_cpu.cuh"
+#include "method_decoder_cpu.cuh"
 
 namespace llm_less_decoder_gr
 {

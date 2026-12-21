@@ -2,8 +2,8 @@
 #include <random>
 #include <vector>
 
-#include "brute_force.cuh"
-#include "decoder_cpu.cuh"
+#include "method_brute_force.cuh"
+#include "method_decoder_cpu.cuh"
 #include "util.cuh"
 
 using namespace llm_less_decoder_gr;
