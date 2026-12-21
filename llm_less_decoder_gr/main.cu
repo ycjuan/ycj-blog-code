@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <iostream>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -154,6 +155,16 @@ int main(int argc, char** argv)
     }
     Timer timer;
 
+    // Constructed once (if needed) so embedding-table upload and device
+    // buffer allocation aren't counted in decode() timing and aren't
+    // repeated across calls.
+    std::unique_ptr<GpuDecoderV0> gpuDecoder;
+    if (opt.runGpu)
+    {
+        int maxW   = opt.runBruteForce ? std::max(WExact, opt.W) : opt.W;
+        gpuDecoder = std::make_unique<GpuDecoderV0>(v_emb, S, T, D, maxW);
+    }
+
     std::vector<float> v_bruteScore;
     bool               haveBruteScore = false;
     if (opt.runBruteForce)
@@ -178,7 +189,7 @@ int main(int argc, char** argv)
     if (opt.runGpu && haveBruteScore)
     {
         timer.tic();
-        std::vector<Beam> v_beamExact = decodeGpuV0(v_emb, h, S, T, D, WExact);
+        std::vector<Beam> v_beamExact = gpuDecoder->decode(h, WExact);
         float             timeMsExact = timer.tocMs();
         std::cout << "decodeGpuV0 (exact, W=S^(T-1)) took " << timeMsExact << " ms" << std::endl;
         std::cout << "decodeGpuV0 exact-beam vs brute-force match: "
@@ -198,7 +209,7 @@ int main(int argc, char** argv)
     if (opt.runGpu)
     {
         timer.tic();
-        std::vector<Beam> v_beam = decodeGpuV0(v_emb, h, S, T, D, opt.W);
+        std::vector<Beam> v_beam = gpuDecoder->decode(h, opt.W);
         float             timeMs = timer.tocMs();
         printBeams("decodeGpuV0", v_beam, timeMs);
     }
