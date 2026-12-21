@@ -2,7 +2,7 @@
 
 Experiment: an "LLM-less decoder" for generative retrieval (GR).
 
-## 1. Setup
+## Setup
 
 - There is an input embedding `h` (dim `D`), coming from the last hidden
   layer of prefill. We don't touch how it's produced — we just assume it
@@ -25,7 +25,7 @@ Experiment: an "LLM-less decoder" for generative retrieval (GR).
   among `{h, code_1, ..., code_t}` involving the layer-`t` code, plus
   everything already accumulated from previous layers (cumulative).
 
-## 2. Current implementation (this PR)
+## Current implementation (this PR)
 
 CPU reference version: correctness-first, deliberately simple — plain nested
 loops / vector-vector dot products, no modularization into "GEMM" or
