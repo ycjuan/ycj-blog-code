@@ -112,4 +112,4 @@ Planned future improvement:
 - **batching**: batch across requests. E.g. with batch size 2, do
   `[h1, h2] * [a0, ..., aS]` in the first layer instead of processing `h1`
   and `h2` separately.
-
+- **topk**: check https://arxiv.org/abs/2608.12573 to see if we can get some speedup there
