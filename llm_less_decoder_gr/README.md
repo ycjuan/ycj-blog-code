@@ -58,8 +58,8 @@ loops / vector-vector dot products, no modularization into "GEMM" or
 
 ## 3. GPU implementation (planned, variant by variant)
 
-Each variant is a separate, future PR that improves on one specific thing
-over the previous one:
+Also done in this PR, variant by variant, each one improving on one
+specific thing over the previous one:
 
 - **v0 — naive**: always do vector-mat-mul. E.g. for the first layer, if we
   select `a0, a1`, we do `a0 * [b0, ..., bS]`, then `a1 * [b0, ..., bS]` as
@@ -94,7 +94,7 @@ approach. Needs to be validated/refined once we get to implementing it.
 
 ## 4. Improvement ideas / future work (not yet implemented)
 
-- The GPU variants (v0–v3) above, plus whatever comes after v3.
+- Whatever comes after v3 for the GPU implementation.
 - Beam survivor manager design (see open question above) — needs a real
   implementation and perf validation on GPU.
 - **Embedding lookup caching**: avoid repeated memcpy for embedding lookups
