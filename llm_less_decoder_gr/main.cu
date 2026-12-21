@@ -6,6 +6,8 @@
 #include <stdexcept>
 #include <vector>
 
+#include <cuda_bf16.h>
+
 #include "method_brute_force.cuh"
 #include "method_decoder_cpu.cuh"
 #include "method_decoder_gpu_v0.cuh"
@@ -157,6 +159,23 @@ int main(int argc, char** argv)
     for (float& v : v_emb)
     {
         v = distribution(generator);
+    }
+
+    // Round-trip h and v_emb through bf16 (cast down, then back up to
+    // fp32) right after generation. The GPU decoder's gemm runs in bf16
+    // (for tensor-core throughput on hardware that supports it), so its
+    // dot products are computed on bf16-rounded embeddings. Baking that
+    // same rounding into the values used by the CPU reference and the
+    // brute-force oracle means all three operate on identical numbers, so
+    // exact-match correctness checks stay meaningful instead of failing on
+    // bf16 rounding noise.
+    for (float& v : h)
+    {
+        v = __bfloat162float(__float2bfloat16(v));
+    }
+    for (float& v : v_emb)
+    {
+        v = __bfloat162float(__float2bfloat16(v));
     }
 
     // --------------

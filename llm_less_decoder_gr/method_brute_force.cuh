@@ -27,16 +27,25 @@ inline float bruteForceScore(const std::vector<float>& v_emb,
         v_chosenEmb[t] = getEmb(v_emb, S, T, D, t, v_codeIdx[t]);
     }
 
-    float score = 0.f;
+    // Incrementally build embSum and round each layer's query (h + embSum)
+    // to bf16, exactly mirroring decodeCpu / the GPU decoder (see
+    // method_decoder_cpu.cuh's file header), instead of the simpler
+    // (but, with bf16 rounding in the mix, no-longer-equivalent)
+    // sum-of-all-pairwise-dot-products formula.
+    float               score = 0.f;
+    std::vector<float>  embSum(D, 0.f);
+    std::vector<float>  query(D);
     for (int t = 0; t < T; t++)
     {
-        score += dotRaw(h.data(), v_chosenEmb[t], D);
-    }
-    for (int t1 = 0; t1 < T; t1++)
-    {
-        for (int t2 = t1 + 1; t2 < T; t2++)
+        const float* emb = v_chosenEmb[t];
+        for (int d = 0; d < D; d++)
         {
-            score += dotRaw(v_chosenEmb[t1], v_chosenEmb[t2], D);
+            query[d] = roundBf16(h[d] + embSum[d]);
+        }
+        score += dotRaw(query.data(), emb, D);
+        for (int d = 0; d < D; d++)
+        {
+            embSum[d] += emb[d];
         }
     }
     return score;

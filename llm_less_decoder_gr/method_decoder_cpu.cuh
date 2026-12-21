@@ -27,11 +27,23 @@
 //     products among {h, code_1, code_2, ..., code_t} that are "new"
 //     at this layer, i.e. every pair involving the layer-t code, plus
 //     everything already accumulated from previous layers.
+//
+// bf16 rounding note:
+//   - h and v_emb are generated already rounded through bf16 (see main.cu),
+//     so they match what the GPU decoder's bf16 embedding table holds.
+//   - The GPU decoder also rounds each layer's query (h + running embSum)
+//     to bf16 right before the matmul (embSum itself stays fp32-accumulated
+//     across layers; only the transient query is rounded). To keep this
+//     CPU reference and the brute-force oracle bit-exact-comparable with
+//     the GPU, roundBf16() below is applied to the query the same way,
+//     both here and in method_brute_force.cuh.
 // -----------------------------------------------------------------------------
 
 #include <algorithm>
 #include <cassert>
 #include <vector>
+
+#include <cuda_bf16.h>
 
 namespace llm_less_decoder_gr
 {
@@ -59,6 +71,13 @@ struct Candidate
     int   codeIdx        = 0;
     float score          = 0.f;
 };
+
+// Rounds a float down to bf16 and back to fp32, matching the rounding the
+// GPU decoder applies to its per-layer query right before the matmul.
+inline float roundBf16(float v)
+{
+    return __bfloat162float(__float2bfloat16(v));
+}
 
 inline float dot(const std::vector<float>& a, const std::vector<float>& b, int D)
 {
@@ -156,18 +175,23 @@ inline std::vector<Beam> decodeCpu(const std::vector<float>& v_emb,
         else
         {
             // Later layers: for every surviving beam, try every candidate
-            // code at this layer. New score contribution is:
-            //   h . code_t  +  sum_{prev layers} (prev_code . code_t)
-            // The second term is exactly dot(beam.v_embSum, code_t_emb)
-            // since v_embSum is the elementwise sum of all previously chosen
-            // embeddings.
+            // code at this layer. New score contribution is
+            // query_t . code_t, where query_t = roundBf16(h + embSum) --
+            // embSum being the elementwise sum of all previously chosen
+            // embeddings -- matching the GPU decoder's per-layer bf16
+            // query rounding (see file header).
+            std::vector<float> query(D);
             for (int parentBeamIdx = 0; parentBeamIdx < static_cast<int>(v_beam.size()); parentBeamIdx++)
             {
                 const Beam& beam = v_beam[parentBeamIdx];
+                for (int d = 0; d < D; d++)
+                {
+                    query[d] = roundBf16(h[d] + beam.v_embSum[d]);
+                }
                 for (int x = 0; x < S; x++)
                 {
                     const float* emb          = getEmb(v_emb, S, T, D, layer, x);
-                    float        newTermScore = dotRaw(h.data(), emb, D) + dotRaw(beam.v_embSum.data(), emb, D);
+                    float        newTermScore = dotRaw(query.data(), emb, D);
 
                     Candidate cand;
                     cand.parentBeamIdx = parentBeamIdx;

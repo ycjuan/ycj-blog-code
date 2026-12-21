@@ -56,6 +56,7 @@
 #include <vector>
 
 #include <cublas_v2.h>
+#include <cuda_bf16.h>
 #include <thrust/copy.h>
 #include <thrust/execution_policy.h>
 #include <thrust/functional.h>
@@ -80,14 +81,17 @@ namespace llm_less_decoder_gr
         }                                                                                                              \
     }
 
-// query[w * D + d] = h[d] + embSum[w * D + d], for w in [0, numQueries).
-__global__ void kn_buildQuery(const float* d_h, const float* d_embSum, int numQueries, int D, float* d_query)
+// query[w * D + d] = bf16(h[d] + embSum[w * D + d]), for w in [0, numQueries).
+// embSum/h stay fp32 (accumulated over up to T layers; we don't want that
+// accumulation to lose precision), and we only round down to bf16 at the
+// very last step, right before feeding the gemm.
+__global__ void kn_buildQuery(const float* d_h, const float* d_embSum, int numQueries, int D, __nv_bfloat16* d_query)
 {
     int d = blockIdx.x * blockDim.x + threadIdx.x;
     int w = blockIdx.y * blockDim.y + threadIdx.y;
     if (d < D && w < numQueries)
     {
-        d_query[static_cast<size_t>(w) * D + d] = d_h[d] + d_embSum[static_cast<size_t>(w) * D + d];
+        d_query[static_cast<size_t>(w) * D + d] = __float2bfloat16(d_h[d] + d_embSum[static_cast<size_t>(w) * D + d]);
     }
 }
 
@@ -189,8 +193,23 @@ public:
         CHECK_CUDA(cudaMalloc(&d_emb_, v_emb.size() * sizeof(float)));
         CHECK_CUDA(cudaMemcpy(d_emb_, v_emb.data(), v_emb.size() * sizeof(float), cudaMemcpyHostToDevice));
 
+        // bf16 copy of the embedding table, used only as the gemm's input
+        // operand (for tensor-core throughput); d_emb_ (fp32) above is kept
+        // around for the embSum gather kernel, which accumulates up to T
+        // embeddings per beam and should do that in fp32, not bf16.
+        {
+            std::vector<__nv_bfloat16> v_embBf16(v_emb.size());
+            for (size_t i = 0; i < v_emb.size(); i++)
+            {
+                v_embBf16[i] = __float2bfloat16(v_emb[i]);
+            }
+            CHECK_CUDA(cudaMalloc(&d_embBf16_, v_embBf16.size() * sizeof(__nv_bfloat16)));
+            CHECK_CUDA(cudaMemcpy(
+                d_embBf16_, v_embBf16.data(), v_embBf16.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        }
+
         CHECK_CUDA(cudaMalloc(&d_h_, D_ * sizeof(float)));
-        CHECK_CUDA(cudaMalloc(&d_query_, maxNumQueries * D_ * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_query_, maxNumQueries * D_ * sizeof(__nv_bfloat16)));
         CHECK_CUDA(cudaMalloc(&d_prevScore_, maxNumQueries * sizeof(float)));
         CHECK_CUDA(cudaMalloc(&d_score_, maxN * sizeof(float)));
         CHECK_CUDA(cudaMalloc(&d_index_, maxN * sizeof(int)));
@@ -241,6 +260,7 @@ public:
         cublasDestroy(cublasHandle_);
         thrustAllocator_.free();
         cudaFree(d_emb_);
+        cudaFree(d_embBf16_);
         cudaFree(d_h_);
         cudaFree(d_query_);
         cudaFree(d_prevScore_);
@@ -300,11 +320,12 @@ public:
 
         for (int layer = 0; layer < T_; layer++)
         {
-            const float* d_embLayer = d_emb_ + static_cast<size_t>(layer) * S * D;
+            const float*        d_embLayer     = d_emb_ + static_cast<size_t>(layer) * S * D;     // fp32, for embSum gather
+            const __nv_bfloat16* d_embLayerBf16 = d_embBf16_ + static_cast<size_t>(layer) * S * D; // bf16, for the gemm
             int          numQueries = numToKeep;
             size_t       N          = static_cast<size_t>(numQueries) * S;
 
-            // Build the [numQueries x D] query matrix on the device: query = h + embSum.
+            // Build the [numQueries x D] query matrix on the device: query = bf16(h + embSum).
             timer.tic();
             dim3 blockQ(32, 8);
             dim3 gridQ((D + blockQ.x - 1) / blockQ.x, (numQueries + blockQ.y - 1) / blockQ.y);
@@ -312,35 +333,41 @@ public:
             CHECK_CUDA(cudaDeviceSynchronize());
             msBuildQuery += timer.tocMs();
 
-            // d_score_ (row-major [numQueries x S]) = d_query_ (row-major
-            // [numQueries x D]) * d_embLayer (row-major [S x D])^T.
+            // d_score_ (row-major [numQueries x S], fp32) = d_query_
+            // (row-major [numQueries x D], bf16) * d_embLayerBf16 (row-major
+            // [S x D], bf16)^T, accumulated in fp32.
             //
             // cuBLAS is column-major. A row-major [p x q] buffer is the same
             // memory as a column-major [q x p] buffer holding its
             // transpose, so:
-            //   d_embLayer -> column-major [D x S], i.e. emb^T
-            //   d_query_   -> column-major [D x numQueries], i.e. query^T
-            //   d_score_   -> column-major [S x numQueries], i.e. score^T
+            //   d_embLayerBf16 -> column-major [D x S], i.e. emb^T
+            //   d_query_       -> column-major [D x numQueries], i.e. query^T
+            //   d_score_       -> column-major [S x numQueries], i.e. score^T
             // We want score^T = emb * query^T, i.e. column-major
             //   [S x numQueries] = (emb^T)^T [S x D] * query^T [D x numQueries]
             // so op(emb^T) = transpose, op(query^T) = none.
             timer.tic();
             float alpha = 1.f;
             float beta  = 0.f;
-            CHECK_CUBLAS(cublasSgemm(cublasHandle_,
-                                     CUBLAS_OP_T,
-                                     CUBLAS_OP_N,
-                                     S,
-                                     numQueries,
-                                     D,
-                                     &alpha,
-                                     d_embLayer,
-                                     D,
-                                     d_query_,
-                                     D,
-                                     &beta,
-                                     d_score_,
-                                     S));
+            CHECK_CUBLAS(cublasGemmEx(cublasHandle_,
+                                      CUBLAS_OP_T,
+                                      CUBLAS_OP_N,
+                                      S,
+                                      numQueries,
+                                      D,
+                                      &alpha,
+                                      d_embLayerBf16,
+                                      CUDA_R_16BF,
+                                      D,
+                                      d_query_,
+                                      CUDA_R_16BF,
+                                      D,
+                                      &beta,
+                                      d_score_,
+                                      CUDA_R_32F,
+                                      S,
+                                      CUBLAS_COMPUTE_32F,
+                                      CUBLAS_GEMM_DEFAULT));
             CHECK_CUDA(cudaDeviceSynchronize());
             msGemm += timer.tocMs();
 
@@ -523,19 +550,20 @@ private:
     static constexpr int       kNumToSample_        = 10000;
     static constexpr float     kOverSamplingRatio_   = 1.0f;
 
-    float* d_emb_           = nullptr;
-    float* d_h_             = nullptr;
-    float* d_query_         = nullptr;
-    float* d_prevScore_     = nullptr;
-    float* d_score_         = nullptr;
-    int*   d_index_         = nullptr;
-    int*   d_parentBeamIdx_ = nullptr;
-    int*   d_codeIdx_       = nullptr;
-    float* d_embSumA_       = nullptr;
-    float* d_embSumB_       = nullptr;
-    int*   d_histA_         = nullptr;
-    int*   d_histB_         = nullptr;
-    float* d_filteredScore_ = nullptr;
+    float*         d_emb_           = nullptr;
+    __nv_bfloat16* d_embBf16_       = nullptr;
+    float*         d_h_             = nullptr;
+    __nv_bfloat16* d_query_         = nullptr;
+    float*         d_prevScore_     = nullptr;
+    float*         d_score_         = nullptr;
+    int*           d_index_         = nullptr;
+    int*           d_parentBeamIdx_ = nullptr;
+    int*           d_codeIdx_       = nullptr;
+    float*         d_embSumA_       = nullptr;
+    float*         d_embSumB_       = nullptr;
+    int*           d_histA_         = nullptr;
+    int*           d_histB_         = nullptr;
+    float*         d_filteredScore_ = nullptr;
     int*   d_filteredIndex_ = nullptr;
     int*   d_randomIndices_ = nullptr;
     float* d_sampledScores_ = nullptr;
