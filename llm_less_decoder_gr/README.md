@@ -12,7 +12,7 @@ Experiment: an "LLM-less decoder" for generative retrieval (GR).
   for `T=3`.
 - Each semantic code has its own embedding (dim `D`), so there are `S x T`
   embeddings total.
-- We do beam search with beam width `B` to find the top-`B` semantic IDs for
+- We do beam search with beam width `W` to find the top-`W` semantic IDs for
   a given `h`.
 
 ### Scoring
@@ -40,6 +40,6 @@ specific thing over the previous one:
   `[h1, h2] * [a0, ..., aS]` in the first layer instead of processing `h1`
   and `h2` separately.
 - **v3 — top-k improvement**: replace the naive top-k with `thrust::sort`
-  (sort candidates by score, then take the first `B`).
+  (sort candidates by score, then take the first `W`).
 
 Current we only implement **v0**, the rest the planned for the upcoming PRs.

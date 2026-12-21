@@ -16,7 +16,7 @@
 //     A full semantic ID is one code chosen per layer, e.g. <a_12><b_34><c_55>.
 //   - Each semantic code has its own embedding (dim D). So there are
 //     S x T embeddings total, stored as a flat array of size S * T * D.
-//   - We do beam search with beam width B to find the top-B semantic IDs.
+//   - We do beam search with beam width W to find the top-W semantic IDs.
 //
 // Scoring:
 //   - Layer 1 score for code x: h . a_x
@@ -82,15 +82,15 @@ inline const float* getEmb(const std::vector<float>& v_emb, int S, int T, int D,
 // S: number of semantic codes per layer
 // T: number of layers
 // D: embedding dim
-// B: beam width
+// W: beam width
 //
-// Returns the final B beams (semantic IDs + scores), sorted best-first.
+// Returns the final W beams (semantic IDs + scores), sorted best-first.
 inline std::vector<Beam> decodeCpu(const std::vector<float>& v_emb,
                                    const std::vector<float>& h,
                                    int                       S,
                                    int                       T,
                                    int                       D,
-                                   int                       B)
+                                   int                       W)
 {
     assert(static_cast<int>(h.size()) == D);
     assert(static_cast<int>(v_emb.size()) == S * T * D);
@@ -143,13 +143,13 @@ inline std::vector<Beam> decodeCpu(const std::vector<float>& v_emb,
             }
         }
 
-        // Top-k (k = B) selection among all candidates produced at this
+        // Top-k (k = W) selection among all candidates produced at this
         // layer. Simple/straightforward: sort descending by score and keep
-        // the first B. Ties broken arbitrarily (whatever std::sort gives us).
+        // the first W. Ties broken arbitrarily (whatever std::sort gives us).
         std::sort(v_candidate.begin(),
                   v_candidate.end(),
                   [](const Beam& a, const Beam& b) { return a.score > b.score; });
-        int numToKeep = std::min(B, static_cast<int>(v_candidate.size()));
+        int numToKeep = std::min(W, static_cast<int>(v_candidate.size()));
         v_candidate.resize(numToKeep);
 
         v_beam = std::move(v_candidate);

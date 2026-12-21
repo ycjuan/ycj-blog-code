@@ -47,7 +47,7 @@ inline std::vector<float> bruteForceTopScores(const std::vector<float>& v_emb,
                                               int                       S,
                                               int                       T,
                                               int                       D,
-                                              int                       B)
+                                              int                       W)
 {
     std::vector<float> v_allScore;
 
@@ -74,7 +74,7 @@ inline std::vector<float> bruteForceTopScores(const std::vector<float>& v_emb,
     }
 
     std::sort(v_allScore.begin(), v_allScore.end(), std::greater<float>());
-    int numToKeep = std::min(B, static_cast<int>(v_allScore.size()));
+    int numToKeep = std::min(W, static_cast<int>(v_allScore.size()));
     v_allScore.resize(numToKeep);
     return v_allScore;
 }

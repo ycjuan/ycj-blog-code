@@ -15,7 +15,7 @@ using namespace llm_less_decoder_gr;
 //   --D <int>          embedding dim (default 16)
 //   --S <int>          number of semantic codes per layer (default 6)
 //   --T <int>          number of layers (default 3)
-//   --B <int>          beam width for the realistic run (default 3)
+//   --W <int>          beam width for the realistic run (default 3)
 //   --runCpu <0|1>     run the CPU beam search decoder (default 1)
 //   --runGpu <0|1>     run all GPU beam search decoder variants (default 1)
 //   --runBruteForce <0|1>  run the brute-force correctness check (default 1)
@@ -24,7 +24,7 @@ struct Options
     int  D             = 16;
     int  S             = 6;
     int  T             = 3;
-    int  B             = 3;
+    int  W             = 3;
     bool runCpu        = true;
     bool runGpu        = true;
     bool runBruteForce = true;
@@ -53,9 +53,9 @@ Options parseArgs(int argc, char** argv)
         {
             opt.T = std::stoi(val);
         }
-        else if (arg == "--B")
+        else if (arg == "--W")
         {
-            opt.B = std::stoi(val);
+            opt.W = std::stoi(val);
         }
         else if (arg == "--runCpu")
         {
@@ -143,10 +143,10 @@ int main(int argc, char** argv)
     // brute-force enumeration of all S^T semantic IDs. No pruning happens
     // at layer t (1-indexed) as long as the beam width is >= S^(t-1), so
     // S^(T-1) is sufficient for every layer up to (and including) the last.
-    int BExact = 1;
+    int WExact = 1;
     for (int t = 0; t < T - 1; t++)
     {
-        BExact *= S;
+        WExact *= S;
     }
     Timer timer;
 
@@ -155,7 +155,7 @@ int main(int argc, char** argv)
     if (opt.runBruteForce)
     {
         timer.tic();
-        v_bruteScore      = bruteForceTopScores(v_emb, h, S, T, D, BExact);
+        v_bruteScore      = bruteForceTopScores(v_emb, h, S, T, D, WExact);
         float timeMsBrute = timer.tocMs();
         haveBruteScore    = true;
         std::cout << "bruteForceTopScores took " << timeMsBrute << " ms" << std::endl;
@@ -164,9 +164,9 @@ int main(int argc, char** argv)
     if (opt.runCpu && haveBruteScore)
     {
         timer.tic();
-        std::vector<Beam> v_beamExact = decodeCpu(v_emb, h, S, T, D, BExact);
+        std::vector<Beam> v_beamExact = decodeCpu(v_emb, h, S, T, D, WExact);
         float             timeMsExact = timer.tocMs();
-        std::cout << "decodeCpu (exact, B=S^(T-1)) took " << timeMsExact << " ms" << std::endl;
+        std::cout << "decodeCpu (exact, W=S^(T-1)) took " << timeMsExact << " ms" << std::endl;
         std::cout << "decodeCpu exact-beam vs brute-force match: "
                   << (matchesBruteForce(v_beamExact, v_bruteScore) ? "PASS" : "FAIL") << std::endl;
     }
@@ -174,9 +174,9 @@ int main(int argc, char** argv)
     if (opt.runGpu && haveBruteScore)
     {
         timer.tic();
-        std::vector<Beam> v_beamExact = decodeGpuV0(v_emb, h, S, T, D, BExact);
+        std::vector<Beam> v_beamExact = decodeGpuV0(v_emb, h, S, T, D, WExact);
         float             timeMsExact = timer.tocMs();
-        std::cout << "decodeGpuV0 (exact, B=S^(T-1)) took " << timeMsExact << " ms" << std::endl;
+        std::cout << "decodeGpuV0 (exact, W=S^(T-1)) took " << timeMsExact << " ms" << std::endl;
         std::cout << "decodeGpuV0 exact-beam vs brute-force match: "
                   << (matchesBruteForce(v_beamExact, v_bruteScore) ? "PASS" : "FAIL") << std::endl;
     }
@@ -186,7 +186,7 @@ int main(int argc, char** argv)
     if (opt.runCpu)
     {
         timer.tic();
-        std::vector<Beam> v_beam = decodeCpu(v_emb, h, S, T, D, opt.B);
+        std::vector<Beam> v_beam = decodeCpu(v_emb, h, S, T, D, opt.W);
         float             timeMs = timer.tocMs();
         printBeams("decodeCpu", v_beam, timeMs);
     }
@@ -194,7 +194,7 @@ int main(int argc, char** argv)
     if (opt.runGpu)
     {
         timer.tic();
-        std::vector<Beam> v_beam = decodeGpuV0(v_emb, h, S, T, D, opt.B);
+        std::vector<Beam> v_beam = decodeGpuV0(v_emb, h, S, T, D, opt.W);
         float             timeMs = timer.tocMs();
         printBeams("decodeGpuV0", v_beam, timeMs);
     }

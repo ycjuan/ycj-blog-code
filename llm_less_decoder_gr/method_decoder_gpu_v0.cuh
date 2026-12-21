@@ -52,7 +52,7 @@ inline std::vector<Beam> decodeGpuV0(const std::vector<float>& v_emb,
                                      int                       S,
                                      int                       T,
                                      int                       D,
-                                     int                       B)
+                                     int                       W)
 {
     assert(static_cast<int>(h.size()) == D);
     assert(static_cast<int>(v_emb.size()) == S * T * D);
@@ -139,7 +139,7 @@ inline std::vector<Beam> decodeGpuV0(const std::vector<float>& v_emb,
         std::sort(v_candidate.begin(),
                   v_candidate.end(),
                   [](const Beam& a, const Beam& b) { return a.score > b.score; });
-        int numToKeep = std::min(B, static_cast<int>(v_candidate.size()));
+        int numToKeep = std::min(W, static_cast<int>(v_candidate.size()));
         v_candidate.resize(numToKeep);
 
         v_beam = std::move(v_candidate);
