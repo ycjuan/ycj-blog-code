@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cmath>
 #include <iostream>
 #include <memory>
 #include <random>
@@ -18,6 +19,8 @@ using namespace llm_less_decoder_gr;
 //   --S <int>          number of semantic codes per layer (default 6)
 //   --T <int>          number of layers (default 3)
 //   --W <int>          beam width for the realistic run (default 3)
+//   --trials <int>     number of times to repeat the realistic GPU run,
+//                       reporting p95 latency (default 1)
 //   --runCpu <0|1>     run the CPU beam search decoder (default 1)
 //   --runGpu <0|1>     run all GPU beam search decoder variants (default 1)
 //   --runBruteForce <0|1>  run the brute-force correctness check (default 1)
@@ -27,6 +30,7 @@ struct Options
     int  S             = 6;
     int  T             = 3;
     int  W             = 3;
+    int  trials        = 1;
     bool runCpu        = true;
     bool runGpu        = true;
     bool runBruteForce = true;
@@ -58,6 +62,10 @@ Options parseArgs(int argc, char** argv)
         else if (arg == "--W")
         {
             opt.W = std::stoi(val);
+        }
+        else if (arg == "--trials")
+        {
+            opt.trials = std::stoi(val);
         }
         else if (arg == "--runCpu")
         {
@@ -96,6 +104,15 @@ bool matchesBruteForce(const std::vector<Beam>& v_beam, const std::vector<float>
         }
     }
     return true;
+}
+
+// Returns the p95 value of v (not modified in-place; takes a copy to sort).
+float computeP95(std::vector<float> v)
+{
+    std::sort(v.begin(), v.end());
+    int idx = static_cast<int>(std::ceil(0.95 * v.size())) - 1;
+    idx     = std::min(std::max(idx, 0), static_cast<int>(v.size()) - 1);
+    return v[idx];
 }
 
 void printBeams(const std::string& label, const std::vector<Beam>& v_beam, float timeMs)
@@ -208,10 +225,29 @@ int main(int argc, char** argv)
 
     if (opt.runGpu)
     {
-        timer.tic();
-        std::vector<Beam> v_beam = gpuDecoder->decode(h, opt.W);
-        float             timeMs = timer.tocMs();
-        printBeams("decodeGpuV0", v_beam, timeMs);
+        int                trials = std::max(opt.trials, 1);
+        std::vector<float> v_timeMs;
+        v_timeMs.reserve(trials);
+        std::vector<Beam> v_beam;
+        for (int trial = 0; trial < trials; trial++)
+        {
+            timer.tic();
+            // Only print the per-segment breakdown on the last trial, to
+            // avoid spamming output when benchmarking many trials.
+            v_beam        = gpuDecoder->decode(h, opt.W, /*printBreakdown=*/trial == trials - 1);
+            float timeMs  = timer.tocMs();
+            v_timeMs.push_back(timeMs);
+        }
+        if (trials == 1)
+        {
+            printBeams("decodeGpuV0", v_beam, v_timeMs[0]);
+        }
+        else
+        {
+            float p95 = computeP95(v_timeMs);
+            std::cout << "decodeGpuV0 ran " << trials << " trials, p95 = " << p95 << " ms" << std::endl;
+            printBeams("decodeGpuV0", v_beam, v_timeMs.back());
+        }
     }
 
     return 0;

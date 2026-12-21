@@ -110,11 +110,11 @@ public:
     // h). No cudaMalloc/cudaFree happens in here -- all buffers were
     // allocated in the constructor.
     //
-    // Prints a breakdown of time spent in each segment, accumulated across
-    // all T layers. Each GPU segment is bracketed with a
-    // cudaDeviceSynchronize() so the timing reflects actual device work,
-    // not just (async) kernel-launch overhead.
-    std::vector<Beam> decode(const std::vector<float>& h, int W)
+    // If printBreakdown is true, prints a breakdown of time spent in each
+    // segment, accumulated across all T layers. Each GPU segment is
+    // bracketed with a cudaDeviceSynchronize() so the timing reflects
+    // actual device work, not just (async) kernel-launch overhead.
+    std::vector<Beam> decode(const std::vector<float>& h, int W, bool printBreakdown = true)
     {
         assert(static_cast<int>(h.size()) == D_);
         assert(W <= maxW_);
@@ -256,15 +256,18 @@ public:
             msBuildBeam += timer.tocMs();
         }
 
-        std::cout << "  decode() breakdown (summed over " << T_ << " layers):" << std::endl;
-        std::cout << "    buildQuery         : " << msBuildQuery << " ms" << std::endl;
-        std::cout << "    H2D(query)         : " << msH2DQuery << " ms" << std::endl;
-        std::cout << "    gemm               : " << msGemm << " ms" << std::endl;
-        std::cout << "    H2D(prevScore)     : " << msPrevScoreH2D << " ms" << std::endl;
-        std::cout << "    sequence+transform : " << msSequenceTransform << " ms" << std::endl;
-        std::cout << "    sort               : " << msSort << " ms" << std::endl;
-        std::cout << "    D2H(top)           : " << msD2DTop << " ms" << std::endl;
-        std::cout << "    buildBeam          : " << msBuildBeam << " ms" << std::endl;
+        if (printBreakdown)
+        {
+            std::cout << "  decode() breakdown (summed over " << T_ << " layers):" << std::endl;
+            std::cout << "    buildQuery         : " << msBuildQuery << " ms" << std::endl;
+            std::cout << "    H2D(query)         : " << msH2DQuery << " ms" << std::endl;
+            std::cout << "    gemm               : " << msGemm << " ms" << std::endl;
+            std::cout << "    H2D(prevScore)     : " << msPrevScoreH2D << " ms" << std::endl;
+            std::cout << "    sequence+transform : " << msSequenceTransform << " ms" << std::endl;
+            std::cout << "    sort               : " << msSort << " ms" << std::endl;
+            std::cout << "    D2H(top)           : " << msD2DTop << " ms" << std::endl;
+            std::cout << "    buildBeam          : " << msBuildBeam << " ms" << std::endl;
+        }
 
         return v_beam;
     }
