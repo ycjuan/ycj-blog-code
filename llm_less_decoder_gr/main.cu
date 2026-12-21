@@ -25,24 +25,44 @@ using namespace llm_less_decoder_gr;
 //   --W <int>          beam width for the realistic run (default 3)
 //   --trials <int>     number of times to repeat the realistic GPU run,
 //                       reporting p95 latency (default 1)
-//   --numBuffers <int> number of independent GpuDecoderV0::Buffer slots to
-//                       pipeline concurrent requests across, for the QPS
-//                       benchmark (default 1, i.e. no overlap)
+//   --concurrency <ints> comma-separated list of concurrency levels to run
+//                       the QPS benchmark at in the same invocation, e.g.
+//                       "1,2,4,8" (default "1"). Buffers are allocated once
+//                       up front for the max level in the list, and reused
+//                       (a prefix of them) for each smaller level.
 //   --runCpu <0|1>     run the CPU beam search decoder (default 1)
 //   --runGpu <0|1>     run all GPU beam search decoder variants (default 1)
 //   --runBruteForce <0|1>  run the brute-force correctness check (default 1)
 struct Options
 {
-    int  D             = 16;
-    int  S             = 6;
-    int  T             = 3;
-    int  W             = 3;
-    int  trials        = 1;
-    int  numBuffers    = 1;
-    bool runCpu        = true;
-    bool runGpu        = true;
-    bool runBruteForce = true;
+    int              D             = 16;
+    int              S             = 6;
+    int              T             = 3;
+    int              W             = 3;
+    int              trials        = 1;
+    std::vector<int> v_concurrency = { 1 };
+    bool             runCpu        = true;
+    bool             runGpu        = true;
+    bool             runBruteForce = true;
 };
+
+std::vector<int> parseIntList(const std::string& s)
+{
+    std::vector<int> v;
+    size_t           start = 0;
+    while (start <= s.size())
+    {
+        size_t comma = s.find(',', start);
+        size_t end   = (comma == std::string::npos) ? s.size() : comma;
+        v.push_back(std::stoi(s.substr(start, end - start)));
+        if (comma == std::string::npos)
+        {
+            break;
+        }
+        start = comma + 1;
+    }
+    return v;
+}
 
 Options parseArgs(int argc, char** argv)
 {
@@ -75,9 +95,9 @@ Options parseArgs(int argc, char** argv)
         {
             opt.trials = std::stoi(val);
         }
-        else if (arg == "--numBuffers")
+        else if (arg == "--concurrency")
         {
-            opt.numBuffers = std::stoi(val);
+            opt.v_concurrency = parseIntList(val);
         }
         else if (arg == "--runCpu")
         {
@@ -207,8 +227,9 @@ int main(int argc, char** argv)
     std::unique_ptr<GpuDecoderV0> gpuDecoder;
     if (opt.runGpu)
     {
-        int maxW   = opt.runBruteForce ? std::max(WExact, opt.W) : opt.W;
-        gpuDecoder = std::make_unique<GpuDecoderV0>(v_emb, S, T, D, maxW, opt.numBuffers);
+        int maxW      = opt.runBruteForce ? std::max(WExact, opt.W) : opt.W;
+        int maxBuffer = *std::max_element(opt.v_concurrency.begin(), opt.v_concurrency.end());
+        gpuDecoder    = std::make_unique<GpuDecoderV0>(v_emb, S, T, D, maxW, maxBuffer);
     }
 
     std::vector<float> v_bruteScore;
@@ -292,15 +313,20 @@ int main(int argc, char** argv)
         }
 
         // --------------
-        // QPS benchmark: pipeline `trials` decodeAsync() calls round-robin
-        // across numBuffers independent buffers (see
-        // GpuDecoderV0::Buffer), so GPU work for different in-flight
-        // requests can overlap, instead of the fully-sequential single
-        // buffer used above. This is what matters for throughput rather
-        // than single-request latency.
-        int numBuffers = gpuDecoder->numBuffers();
-        if (numBuffers > 1)
+        // QPS benchmark: for each requested concurrency level, pipeline
+        // `trials` decodeAsync() calls round-robin across that many
+        // buffers (see GpuDecoderV0::Buffer), so GPU work for different
+        // in-flight requests can overlap, instead of the fully-sequential
+        // single buffer used above. This is what matters for throughput
+        // rather than single-request latency. All buffers were already
+        // allocated up front (sized for max(v_concurrency)), so we just
+        // reuse a prefix of them for each smaller concurrency level.
+        for (int concurrency : opt.v_concurrency)
         {
+            if (concurrency <= 1)
+            {
+                continue; // concurrency 1 is identical to the p95 benchmark above
+            }
             for (const auto& [usePrecompute, label] : v_gpuMethod)
             {
                 int               trials = std::max(opt.trials, 1);
@@ -308,8 +334,8 @@ int main(int argc, char** argv)
                 timer.tic();
                 for (int trial = 0; trial < trials; trial++)
                 {
-                    int bufferIdx = trial % numBuffers;
-                    if (trial >= numBuffers)
+                    int bufferIdx = trial % concurrency;
+                    if (trial >= concurrency)
                     {
                         // Reusing this buffer slot -- collect its previous
                         // occupant's result first (otherwise we'd clobber
@@ -318,15 +344,15 @@ int main(int argc, char** argv)
                     }
                     gpuDecoder->decodeAsync(h, opt.W, bufferIdx, usePrecompute, /*printBreakdown=*/false);
                 }
-                // Drain whatever's still in flight (the last min(trials, numBuffers) calls).
-                for (int trial = std::max(0, trials - numBuffers); trial < trials; trial++)
+                // Drain whatever's still in flight (the last min(trials, concurrency) calls).
+                for (int trial = std::max(0, trials - concurrency); trial < trials; trial++)
                 {
-                    v_beam = gpuDecoder->waitResult(trial % numBuffers);
+                    v_beam = gpuDecoder->waitResult(trial % concurrency);
                 }
                 float totalMs = timer.tocMs();
                 float qps     = trials / (totalMs / 1000.f);
-                std::cout << label << " (QPS, " << numBuffers << " buffers) ran " << trials << " trials in " << totalMs
-                          << " ms, QPS = " << qps << std::endl;
+                std::cout << label << " (QPS, concurrency=" << concurrency << ") ran " << trials << " trials in "
+                          << totalMs << " ms, QPS = " << qps << std::endl;
                 printBeams(label, v_beam, totalMs / trials);
             }
         }
