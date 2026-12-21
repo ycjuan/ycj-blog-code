@@ -107,6 +107,48 @@ worst case (`maxW`); `decode()` itself never allocates device memory.
   - `main.cu` runs both the recompute and precompute paths side by side in
     every GPU invocation (correctness check, realistic run, and benchmark),
     so they're always directly comparable.
+- **Concurrent requests via multiple buffers** (first cut at "batching",
+  `GpuDecoderV0::Buffer`): rather than true batching (stacking multiple
+  requests' queries into one gemm), each in-flight request is assigned its
+  own `Buffer` — its own CUDA stream, own cuBLAS handle (bound to that
+  stream), own device scratch space (query/score/embSum/history/etc.), own
+  pinned host staging memory for `h` and the result — so independent
+  requests' GPU work *can* overlap instead of being forced fully serial.
+  `GpuDecoderV0(..., numBuffers)` constructs `numBuffers` of these up
+  front. `decodeAsync(h, W, bufferIdx, ...)` queues one request's full
+  T-layer decode onto `v_buffer_[bufferIdx]`'s stream and returns
+  immediately (it copies `h` into the buffer's own pinned memory first, so
+  it's safe to let the caller's `h` go out of scope right away);
+  `waitResult(bufferIdx)` blocks until that buffer's queued work finishes
+  and returns the result. `decode(...)` is a synchronous convenience
+  wrapper (`decodeAsync` + `waitResult`, `bufferIdx=0`) kept for
+  single-request use (the correctness checks, the per-request p95
+  benchmark). This optimizes for throughput (QPS) across many concurrent
+  requests rather than single-request latency, since now a different
+  buffer's requests queue up and potentially overlap rather than blocking
+  behind each other.
+  - `main.cu`'s QPS benchmark (`--numBuffers`) pipelines `--trials`
+    requests round-robin across the buffers: it only waits on a buffer
+    slot right before reusing it, so up to `numBuffers` requests can be
+    in flight on the GPU at once.
+  - Measured on this project's T4 test GPU: on the large benchmark config
+    (`D=1024, S=8192, T=3, W=5000`, where a single request's gemm/sort
+    already keeps the GPU busy for several ms), adding buffers did **not**
+    improve QPS — the GPU is already saturated by one request at a time,
+    so overlapping more doesn't help. On a much smaller config
+    (`D=64, S=500, T=3, W=200`, where a single request only keeps the GPU
+    busy for well under a millisecond), a handful of buffers gave a modest
+    QPS bump over a single buffer, but pushing to many more buffers didn't
+    help further — at that point the single CPU thread's cost of issuing
+    work (kernel launches, thrust calls, cuBLAS calls) across `T` layers
+    per request becomes the bottleneck, not GPU idle time. This is
+    expected for a "fire async calls from one host thread" first attempt:
+    it removes a real source of serialization (one stream and one set of
+    buffers made every request block behind the previous one), but
+    genuinely moving the throughput ceiling further would need either
+    multiple host threads issuing concurrently, or true batching (stacking
+    multiple requests' queries into one gemm, so the GPU does more useful
+    work per kernel launch instead of more launches).
 
 Planned future improvement:
 - **batching**: batch across requests. E.g. with batch size 2, do
