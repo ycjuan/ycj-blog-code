@@ -23,4 +23,4 @@ echo "=== Run 0: small config with brute-force correctness check (CPU + GPU) ===
 
 echo ""
 echo "=== Run 1: GPU only (no CPU, no brute-force) ==="
-./build/test_decoder_cpu --D 4096 --S 8192 --T 3 --W 5000 --runCpu 0 --runGpu 1 --runBruteForce 0
+./build/test_decoder_cpu --D 1024 --S 8192 --T 3 --W 5000 --runCpu 0 --runGpu 1 --runBruteForce 0
