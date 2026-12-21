@@ -19,6 +19,7 @@ set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
 # Find CUDA
 find_package(CUDA REQUIRED)
+find_package(CUDAToolkit REQUIRED)
 
 # Add executable
 add_executable(test_decoder_cpu main.cu)
@@ -37,3 +38,6 @@ target_compile_options(test_decoder_cpu PRIVATE
 
 # Set linker language to CUDA
 set_target_properties(test_decoder_cpu PROPERTIES LINKER_LANGUAGE CUDA)
+
+# Link cuBLAS
+target_link_libraries(test_decoder_cpu PRIVATE CUDA::cublas)
