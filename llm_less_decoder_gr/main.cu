@@ -6,7 +6,7 @@
 
 #include "method_brute_force.cuh"
 #include "method_decoder_cpu.cuh"
-#include "method_decoder_gpu_v0.cuh"
+#include "method_decoder_gpu_v1.cuh"
 #include "util.cuh"
 
 using namespace llm_less_decoder_gr;
@@ -178,10 +178,10 @@ int main(int argc, char** argv)
     if (opt.runGpu && haveBruteScore)
     {
         timer.tic();
-        std::vector<Beam> v_beamExact = decodeGpuV0(v_emb, h, S, T, D, WExact);
+        std::vector<Beam> v_beamExact = decodeGpuV1(v_emb, h, S, T, D, WExact);
         float             timeMsExact = timer.tocMs();
-        std::cout << "decodeGpuV0 (exact, W=S^(T-1)) took " << timeMsExact << " ms" << std::endl;
-        std::cout << "decodeGpuV0 exact-beam vs brute-force match: "
+        std::cout << "decodeGpuV1 (exact, W=S^(T-1)) took " << timeMsExact << " ms" << std::endl;
+        std::cout << "decodeGpuV1 exact-beam vs brute-force match: "
                   << (matchesBruteForce(v_beamExact, v_bruteScore) ? "PASS" : "FAIL") << std::endl;
     }
 
@@ -198,9 +198,9 @@ int main(int argc, char** argv)
     if (opt.runGpu)
     {
         timer.tic();
-        std::vector<Beam> v_beam = decodeGpuV0(v_emb, h, S, T, D, opt.W);
+        std::vector<Beam> v_beam = decodeGpuV1(v_emb, h, S, T, D, opt.W);
         float             timeMs = timer.tocMs();
-        printBeams("decodeGpuV0", v_beam, timeMs);
+        printBeams("decodeGpuV1", v_beam, timeMs);
     }
 
     return 0;

@@ -30,16 +30,17 @@ Experiment: an "LLM-less decoder" for generative retrieval (GR).
 For GPU implementations, we will do it variant by variant, so that we can learn how each one improvs on one
 specific thing over the previous one:
 
-- **v0 — naive**: always do vector-mat-mul. E.g. for the first layer, if we
-  select `a0, a1`, we do `a0 * [b0, ..., bS]`, then `a1 * [b0, ..., bS]` as
-  two separate vec-mat-muls.
-- **v1 — aggregate into mat-mat-mul**: aggregate the per-beam vec-mat-muls
-  from v0 into a single mat-mat-mul. For the example above: `[a0, a1] *
-  [b0, ..., bS]` as one mat-mat-mul.
+- **v1 — mat-mat-mul**: all surviving beams' queries for a layer are
+  aggregated into a single mat-mat-mul, instead of one vec-mat-mul per
+  beam. E.g. for the first layer, if we select `a0, a1`, we do
+  `[a0, a1] * [b0, ..., bS]` as one mat-mat-mul (not two separate
+  vec-mat-muls).
 - **v2 — batching**: batch across requests. E.g. with batch size 2, do
   `[h1, h2] * [a0, ..., aS]` in the first layer instead of processing `h1`
   and `h2` separately.
 - **v3 — top-k improvement**: replace the naive top-k with `thrust::sort`
   (sort candidates by score, then take the first `W`).
 
-Current we only implement **v0**, the rest the planned for the upcoming PRs.
+Currently we only implement **v1**, the rest are planned for the upcoming PRs.
+(There's no plain vec-mat-mul variant — it was dropped for being too
+slow to be worth shipping even as a baseline.)
