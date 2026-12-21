@@ -31,7 +31,7 @@ target_include_directories(test_decoder_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
 # Compiler flags
 target_compile_options(test_decoder_cpu PRIVATE
-    $<$<COMPILE_LANGUAGE:CUDA>:-O3>
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --extended-lambda>
     $<$<COMPILE_LANGUAGE:CXX>:-O3>
 )
 
