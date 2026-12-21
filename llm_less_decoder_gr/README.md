@@ -149,9 +149,60 @@ worst case (`maxW`); `decode()` itself never allocates device memory.
     multiple host threads issuing concurrently, or true batching (stacking
     multiple requests' queries into one gemm, so the GPU does more useful
     work per kernel launch instead of more launches).
+  - `main.cu`'s `--concurrency <ints>` flag (e.g. `1,2,4,8`) sweeps several
+    concurrency levels in one invocation: `GpuDecoderV0` is constructed
+    once with `numBuffers = max(list)`, and the QPS pipeline above is run
+    once per level in the list, reusing a prefix of the pre-allocated
+    buffers each time.
+- **`GpuDecoderV1` — true batching**: rather than firing independent
+  per-request async calls (as `GpuDecoderV0::Buffer` does), `GpuDecoderV1`
+  stacks `batchSize` requests' queries into a single gemm (and a single
+  buildQuery/transform/gather call) per layer — the GPU does genuinely more
+  work per kernel launch instead of more launches, which is the real
+  throughput lever `GpuDecoderV0`'s buffering couldn't pull. `batchSize` is
+  fixed at construction (all device buffers are sized for exactly
+  `batchSize x maxW`); `decode(v_h, W)` requires exactly `batchSize` inputs
+  and runs all of them through the `T`-layer beam search in lockstep,
+  returning one result per request.
+  - Row layout: at a given layer, request `b`'s rows occupy a contiguous
+    block `[b * numQueriesPerBatch, (b+1) * numQueriesPerBatch)`. This
+    means the gemm, `buildQuery`, and the score-accumulation step need no
+    batch-aware logic at all (they only ever look at a row's own data) —
+    only two things need to be batch-aware:
+    - **top-k must stay batch-local**: each request's top-`W` can only come
+      from its own `S` candidates, so top-k is `batchSize` separate calls
+      into the same sort logic as `GpuDecoderV0`, each over its own
+      contiguous segment of the shared score/index buffers (reusing one
+      scratch allocation across the `batchSize` calls). This is still
+      `batchSize` sort calls per layer, not one fused segmented sort — a
+      possible future improvement.
+    - **the embSum/history gather step** needs each row's batch index (to
+      index into the right request's previous-layer state), via dedicated
+      batch-aware kernels (`kn_buildQueryBatched`, `kn_gatherEmbSumBatched`,
+      `kn_gatherHistoryBatched`).
+  - A subtlety that caused an early bug: the per-(query,code) sort index
+    fed into these batch-aware gather kernels must be *local* to each
+    request's own segment (`globalFlatIdx % segmentSize`), not the plain
+    global flat index across the whole stacked batch — using a global
+    index silently works at layers where nothing is pruned (everything
+    survives regardless of index correctness) but breaks as soon as a
+    layer actually narrows the beam, since the batch-aware kernels add
+    their own per-request offset on top of it.
+  - Scope: this first cut only implements the recompute-every-layer (gemm)
+    scoring path, not the precomputed-pairDot path.
+  - Measured on this project's T4 test GPU, large benchmark config
+    (`D=1024, S=8192, T=3, W=5000`): batching gave essentially the **same**
+    QPS as single-request `GpuDecoderV0` (batchSize 2/4/8 all ~94-95 QPS vs
+    ~92-93 QPS unbatched) — consistent with the earlier finding that this
+    config is GPU-compute-bound per request, so stacking more rows into one
+    gemm doesn't meaningfully change the total FLOPs or memory traffic; it
+    mainly saves launch/sync overhead, which was already a tiny fraction of
+    per-request time at this size. True batching is expected to matter much
+    more for configs where per-request launch/dispatch overhead dominates
+    (the small-config regime where `GpuDecoderV0`'s buffering also showed
+    its QPS gains flatten out due to host-side dispatch cost).
 
-Planned future improvement:
-- **batching**: batch across requests. E.g. with batch size 2, do
-  `[h1, h2] * [a0, ..., aS]` in the first layer instead of processing `h1`
-  and `h2` separately.
+Planned future improvements:
+- **fused segmented top-k**: replace `GpuDecoderV1`'s per-batch sort loop
+  with a single segmented sort/top-k call across all requests at once.
 - **topk**: check https://arxiv.org/abs/2608.12573 to see if we can get some speedup there

@@ -13,6 +13,7 @@
 #include "method_brute_force.cuh"
 #include "method_decoder_cpu.cuh"
 #include "method_decoder_gpu_v0.cuh"
+#include "method_decoder_gpu_v1.cuh"
 #include "util.cuh"
 
 using namespace llm_less_decoder_gr;
@@ -354,6 +355,59 @@ int main(int argc, char** argv)
                 std::cout << label << " (QPS, concurrency=" << concurrency << ") ran " << trials << " trials in "
                           << totalMs << " ms, QPS = " << qps << std::endl;
                 printBeams(label, v_beam, totalMs / trials);
+            }
+        }
+
+        // --------------
+        // GpuDecoderV1 "true batching" QPS benchmark: for each requested
+        // concurrency level c (> 1), stack c requests into a single
+        // decode() call (one gemm/top-k/gather per layer across all c
+        // requests at once), repeated trials/c times, instead of firing c
+        // independent decodeAsync() calls like the GpuDecoderV0 QPS
+        // benchmark above. Same h repeated across the batch (a real
+        // workload would of course have distinct h per request; the
+        // decoder itself has no special-casing for identical inputs).
+        // Only the recompute (gemm) scoring path is implemented for V1
+        // (see method_decoder_gpu_v1.cuh).
+        for (int concurrency : opt.v_concurrency)
+        {
+            if (concurrency <= 1)
+            {
+                continue;
+            }
+            int          maxW = opt.runBruteForce ? std::max(WExact, opt.W) : opt.W;
+            GpuDecoderV1 gpuDecoderV1(v_emb, S, T, D, maxW, concurrency);
+
+            if (haveBruteScore)
+            {
+                std::vector<std::vector<float>> v_hExactBatch(concurrency, h);
+                std::vector<std::vector<Beam>>  v_resultExact = gpuDecoderV1.decode(v_hExactBatch, WExact);
+                bool                            allMatch      = true;
+                for (const auto& v_beamExact : v_resultExact)
+                {
+                    allMatch = allMatch && matchesBruteForce(v_beamExact, v_bruteScore);
+                }
+                std::cout << "decodeGpuV1 (true batch, batchSize=" << concurrency
+                          << ") exact-beam vs brute-force match: " << (allMatch ? "PASS" : "FAIL") << std::endl;
+            }
+
+            int                             trials     = std::max(opt.trials, 1);
+            int                             numBatches = std::max(trials / concurrency, 1);
+            std::vector<std::vector<float>> v_hBatch(concurrency, h);
+            std::vector<std::vector<Beam>>  v_result;
+            timer.tic();
+            for (int i = 0; i < numBatches; i++)
+            {
+                v_result = gpuDecoderV1.decode(v_hBatch, opt.W);
+            }
+            float totalMs       = timer.tocMs();
+            int   totalRequests = numBatches * concurrency;
+            float qps           = totalRequests / (totalMs / 1000.f);
+            std::cout << "decodeGpuV1 (true batch, batchSize=" << concurrency << ") ran " << numBatches << " batches ("
+                      << totalRequests << " requests) in " << totalMs << " ms, QPS = " << qps << std::endl;
+            if (!v_result.empty())
+            {
+                printBeams("decodeGpuV1 (true batch)", v_result[0], totalMs / totalRequests);
             }
         }
     }
