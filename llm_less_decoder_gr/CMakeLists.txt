@@ -20,11 +20,11 @@ set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 # Find CUDA
 find_package(CUDA REQUIRED)
 
-# Add executable (CPU-only for now; GPU version to be added later)
+# Add executable
 add_executable(test_decoder_cpu main.cu)
 
 # Set CUDA architecture
-set_property(TARGET test_decoder_cpu PROPERTY CUDA_ARCHITECTURES 89)
+set_property(TARGET test_decoder_cpu PROPERTY CUDA_ARCHITECTURES 75)
 
 # Include directories
 target_include_directories(test_decoder_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

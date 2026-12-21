@@ -18,4 +18,4 @@ if [ "$REBUILD" -eq 1 ] || [ ! -d build ]; then
     cd ..
 fi
 
-./build/test_decoder_cpu --D 16 --S 6 --T 3 --B 3 --runCpu 1 --runBruteForce 1
+./build/test_decoder_cpu --D 16 --S 6 --T 3 --B 3 --runCpu 1 --runGpuV0 1 --runBruteForce 1
