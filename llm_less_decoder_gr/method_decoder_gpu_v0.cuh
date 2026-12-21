@@ -86,15 +86,16 @@ public:
 
         CHECK_CUBLAS(cublasCreate(&cublasHandle_));
 
-        // thrust::sort_by_key scratch space, reserved once up front for the
-        // worst-case N = maxW * S.
-        sortAllocator_.malloc(maxN * (sizeof(float) + sizeof(int)) + (16u << 20));
+        // Scratch space for all thrust calls (sequence, transform,
+        // sort_by_key), reserved once up front for the worst-case
+        // N = maxW * S so no thrust call ever triggers its own cudaMalloc.
+        thrustAllocator_.malloc(maxN * (sizeof(float) + sizeof(int)) + (16u << 20));
     }
 
     ~GpuDecoderV0()
     {
         cublasDestroy(cublasHandle_);
-        sortAllocator_.free();
+        thrustAllocator_.free();
         cudaFree(d_emb_);
         cudaFree(d_query_);
         cudaFree(d_prevScore_);
@@ -208,8 +209,8 @@ public:
 
             timer.tic();
             float* d_prevScore = d_prevScore_;
-            thrust::sequence(thrust::device, d_index_, d_index_ + N);
-            thrust::transform(thrust::device,
+            thrust::sequence(thrust::cuda::par(thrustAllocator_), d_index_, d_index_ + N);
+            thrust::transform(thrust::cuda::par(thrustAllocator_),
                               thrust::counting_iterator<size_t>(0),
                               thrust::counting_iterator<size_t>(N),
                               d_score_,
@@ -223,7 +224,7 @@ public:
             msSequenceTransform += timer.tocMs();
 
             timer.tic();
-            thrust::sort_by_key(thrust::cuda::par(sortAllocator_),
+            thrust::sort_by_key(thrust::cuda::par(thrustAllocator_),
                                 d_score_,
                                 d_score_ + N,
                                 d_index_,
@@ -255,15 +256,15 @@ public:
             msBuildBeam += timer.tocMs();
         }
 
-        std::cout << "  decode() breakdown (summed over " << T_ << " layers): "
-                  << "buildQuery=" << msBuildQuery << "ms, "
-                  << "H2D(query)=" << msH2DQuery << "ms, "
-                  << "gemm=" << msGemm << "ms, "
-                  << "H2D(prevScore)=" << msPrevScoreH2D << "ms, "
-                  << "sequence+transform=" << msSequenceTransform << "ms, "
-                  << "sort=" << msSort << "ms, "
-                  << "D2H(top)=" << msD2DTop << "ms, "
-                  << "buildBeam=" << msBuildBeam << "ms" << std::endl;
+        std::cout << "  decode() breakdown (summed over " << T_ << " layers):" << std::endl;
+        std::cout << "    buildQuery         : " << msBuildQuery << " ms" << std::endl;
+        std::cout << "    H2D(query)         : " << msH2DQuery << " ms" << std::endl;
+        std::cout << "    gemm               : " << msGemm << " ms" << std::endl;
+        std::cout << "    H2D(prevScore)     : " << msPrevScoreH2D << " ms" << std::endl;
+        std::cout << "    sequence+transform : " << msSequenceTransform << " ms" << std::endl;
+        std::cout << "    sort               : " << msSort << " ms" << std::endl;
+        std::cout << "    D2H(top)           : " << msD2DTop << " ms" << std::endl;
+        std::cout << "    buildBeam          : " << msBuildBeam << " ms" << std::endl;
 
         return v_beam;
     }
@@ -285,7 +286,7 @@ private:
     std::vector<Beam>  v_beamScratch_;
 
     cublasHandle_t        cublasHandle_;
-    StaticThrustAllocator sortAllocator_;
+    StaticThrustAllocator thrustAllocator_;
 };
 
 } // namespace llm_less_decoder_gr
