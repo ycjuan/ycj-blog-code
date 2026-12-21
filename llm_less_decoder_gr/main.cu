@@ -36,6 +36,7 @@ struct Options
     bool runCpu        = true;
     bool runGpu        = true;
     bool runBruteForce = true;
+    bool usePrecompute = false;
 };
 
 Options parseArgs(int argc, char** argv)
@@ -80,6 +81,10 @@ Options parseArgs(int argc, char** argv)
         else if (arg == "--runBruteForce")
         {
             opt.runBruteForce = std::stoi(val) != 0;
+        }
+        else if (arg == "--usePrecompute")
+        {
+            opt.usePrecompute = std::stoi(val) != 0;
         }
         else
         {
@@ -225,7 +230,7 @@ int main(int argc, char** argv)
     if (opt.runGpu && haveBruteScore)
     {
         timer.tic();
-        std::vector<Beam> v_beamExact = gpuDecoder->decode(h, WExact);
+        std::vector<Beam> v_beamExact = gpuDecoder->decode(h, WExact, /*printBreakdown=*/true, opt.usePrecompute);
         float             timeMsExact = timer.tocMs();
         std::cout << "decodeGpuV0 (exact, W=S^(T-1)) took " << timeMsExact << " ms" << std::endl;
         std::cout << "decodeGpuV0 exact-beam vs brute-force match: "
@@ -253,8 +258,8 @@ int main(int argc, char** argv)
             timer.tic();
             // Only print the per-segment breakdown on the last trial, to
             // avoid spamming output when benchmarking many trials.
-            v_beam        = gpuDecoder->decode(h, opt.W, /*printBreakdown=*/trial == trials - 1);
-            float timeMs  = timer.tocMs();
+            v_beam       = gpuDecoder->decode(h, opt.W, /*printBreakdown=*/trial == trials - 1, opt.usePrecompute);
+            float timeMs = timer.tocMs();
             v_timeMs.push_back(timeMs);
         }
         if (trials == 1)
