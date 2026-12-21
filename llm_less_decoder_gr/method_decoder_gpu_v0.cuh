@@ -22,6 +22,22 @@
 //   - H2D: h (D floats), once.
 //   - D2H: final scores + code-index history (W * (T+1) numbers), once.
 //
+// Top-k itself uses one of two strategies depending on N = numQueries * S
+// (the number of (query, candidate code) pairs to pick the top W from),
+// see sortTopK() below:
+//   - N <= kSamplingThreshold_: exact thrust::sort_by_key over everything.
+//     Cheap enough when N is small (e.g. layer 0, or early layers before
+//     the beam has widened to W), and exact.
+//   - N >  kSamplingThreshold_: approximate sampling-based top-k (ported
+//     from topk/topk_gpu_sampling.cuh): sample a small subset of scores,
+//     sort just that subset to estimate a score threshold around the
+//     desired percentile (with oversampling for safety margin), filter the
+//     full N down to only candidates above that threshold
+//     (thrust::copy_if), and sort only the (much smaller) filtered set.
+//     This is the regime that matters for perf: once the beam reaches
+//     width W, N == W * S every layer, which is where exact sort_by_key
+//     cost dominates (see decode() breakdown).
+//
 // Implemented as a class so that one-time setup -- uploading the embedding
 // table and allocating all device buffers -- happens once in the
 // constructor, not on every decode() call (and so it's not counted in
@@ -36,12 +52,15 @@
 #include <algorithm>
 #include <cassert>
 #include <iostream>
+#include <random>
 #include <vector>
 
 #include <cublas_v2.h>
+#include <thrust/copy.h>
 #include <thrust/execution_policy.h>
 #include <thrust/functional.h>
 #include <thrust/iterator/counting_iterator.h>
+#include <thrust/iterator/zip_iterator.h>
 #include <thrust/sequence.h>
 #include <thrust/sort.h>
 #include <thrust/transform.h>
@@ -126,6 +145,30 @@ __global__ void kn_gatherHistory(const int* d_parentBeamIdx,
     }
 }
 
+// Samples numToSample scores out of d_score[0, N) at the (precomputed,
+// reused-mod-N) random indices in d_randomIndices.
+__global__ void
+kn_sampleScores(const float* d_score, int numToSample, const int* d_randomIndices, int N, float* d_sampledScores)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < numToSample)
+    {
+        d_sampledScores[i] = d_score[d_randomIndices[i] % N];
+    }
+}
+
+// Predicate used by thrust::copy_if to filter (score, index) pairs down to
+// only those above a threshold score, ported from
+// topk/topk_gpu_sampling.cuh's ThresholdPredicate.
+struct AboveThreshold
+{
+    float threshold;
+
+    __host__ __device__ AboveThreshold(float threshold) : threshold(threshold) {}
+
+    template <typename Tuple> __device__ bool operator()(const Tuple& t) const { return thrust::get<0>(t) > threshold; }
+};
+
 class GpuDecoderV0
 {
 public:
@@ -158,15 +201,39 @@ public:
         CHECK_CUDA(cudaMalloc(&d_histA_, maxNumQueries * T_ * sizeof(int)));
         CHECK_CUDA(cudaMalloc(&d_histB_, maxNumQueries * T_ * sizeof(int)));
 
+        // Buffers for the sampling-based top-k path (only used when
+        // N > kSamplingThreshold_): a filtered-candidates buffer (same
+        // worst-case size as d_score_/d_index_, since in the (rare, but
+        // handled) worst case the threshold filters out almost nothing),
+        // plus the small sampled-scores scratch space.
+        CHECK_CUDA(cudaMalloc(&d_filteredScore_, maxN * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_filteredIndex_, maxN * sizeof(int)));
+        CHECK_CUDA(cudaMalloc(&d_randomIndices_, kNumToSample_ * sizeof(int)));
+        CHECK_CUDA(cudaMalloc(&d_sampledScores_, kNumToSample_ * sizeof(float)));
+        {
+            // Random indices mod N are used to sample scores each layer; we
+            // generate them once here (against the worst-case maxN range)
+            // since generating random numbers at runtime would be wasteful.
+            std::default_random_engine           generator;
+            std::uniform_int_distribution<int>   distribution(0, static_cast<int>(maxN) - 1);
+            std::vector<int>                     v_randomIndices(kNumToSample_);
+            for (int i = 0; i < kNumToSample_; i++)
+            {
+                v_randomIndices[i] = distribution(generator);
+            }
+            CHECK_CUDA(cudaMemcpy(
+                d_randomIndices_, v_randomIndices.data(), kNumToSample_ * sizeof(int), cudaMemcpyHostToDevice));
+        }
+
         v_topScore_.resize(maxNumQueries);
         v_hist_.resize(maxNumQueries * T_);
 
         CHECK_CUBLAS(cublasCreate(&cublasHandle_));
 
         // Scratch space for all thrust calls (sequence, transform,
-        // sort_by_key), reserved once up front for the worst-case
+        // sort_by_key, copy_if), reserved once up front for the worst-case
         // N = maxW * S so no thrust call ever triggers its own cudaMalloc.
-        thrustAllocator_.malloc(maxN * (sizeof(float) + sizeof(int)) + (16u << 20));
+        thrustAllocator_.malloc(maxN * (sizeof(float) + sizeof(int)) * 2 + (16u << 20));
     }
 
     ~GpuDecoderV0()
@@ -185,6 +252,10 @@ public:
         cudaFree(d_embSumB_);
         cudaFree(d_histA_);
         cudaFree(d_histB_);
+        cudaFree(d_filteredScore_);
+        cudaFree(d_filteredIndex_);
+        cudaFree(d_randomIndices_);
+        cudaFree(d_sampledScores_);
     }
 
     GpuDecoderV0(const GpuDecoderV0&)            = delete;
@@ -293,16 +364,12 @@ public:
             CHECK_CUDA(cudaDeviceSynchronize());
             msSequenceTransform += timer.tocMs();
 
+            numToKeep = std::min(static_cast<int>(N), W);
+
             timer.tic();
-            thrust::sort_by_key(thrust::cuda::par(thrustAllocator_),
-                                d_score_,
-                                d_score_ + N,
-                                d_index_,
-                                thrust::greater<float>());
+            sortTopK(N, numToKeep);
             CHECK_CUDA(cudaDeviceSynchronize());
             msSort += timer.tocMs();
-
-            numToKeep = std::min(static_cast<int>(N), W);
 
             // Decode the top numToKeep flat indices into (parentBeamIdx,
             // codeIdx) pairs, and stash this layer's top scores as the next
@@ -378,7 +445,83 @@ public:
     }
 
 private:
+    // Ensures the top numToKeep (score, index) pairs out of d_score_[0, N)
+    // / d_index_[0, N) end up sorted descending at the front of d_score_ /
+    // d_index_. Dispatches to an exact full sort for small N, or an
+    // approximate sampling-based top-k (see file header) for large N.
+    void sortTopK(size_t N, int numToKeep)
+    {
+        if (static_cast<long long>(N) <= kSamplingThreshold_)
+        {
+            thrust::sort_by_key(thrust::cuda::par(thrustAllocator_),
+                                d_score_,
+                                d_score_ + N,
+                                d_index_,
+                                thrust::greater<float>());
+            return;
+        }
+
+        // --- Approximate sampling-based top-k ---
+        // 1) Sample kNumToSample_ scores and sort just those, to estimate
+        //    a score threshold near the desired percentile.
+        int        numToSample = std::min(static_cast<int>(N), kNumToSample_);
+        dim3       block1D(256);
+        dim3       gridSample((numToSample + block1D.x - 1) / block1D.x);
+        kn_sampleScores<<<gridSample, block1D>>>(d_score_, numToSample, d_randomIndices_, static_cast<int>(N), d_sampledScores_);
+        thrust::sort(thrust::cuda::par(thrustAllocator_),
+                    d_sampledScores_,
+                    d_sampledScores_ + numToSample,
+                    thrust::greater<float>());
+
+        int targetSampleIdx = static_cast<int>(numToSample * (numToKeep / static_cast<float>(N)) * (1.f + kOverSamplingRatio_));
+        targetSampleIdx      = std::min(std::max(targetSampleIdx, 0), numToSample - 1);
+        float threshold;
+        CHECK_CUDA(cudaMemcpy(&threshold, d_sampledScores_ + targetSampleIdx, sizeof(float), cudaMemcpyDeviceToHost));
+
+        // 2) Filter the full N candidates down to only those above the
+        //    threshold.
+        auto d_scoreIndexZipBegin = thrust::make_zip_iterator(thrust::make_tuple(d_score_, d_index_));
+        auto d_filteredZipBegin   = thrust::make_zip_iterator(thrust::make_tuple(d_filteredScore_, d_filteredIndex_));
+        auto d_filteredZipEnd     = thrust::copy_if(thrust::cuda::par(thrustAllocator_),
+                                                 d_scoreIndexZipBegin,
+                                                 d_scoreIndexZipBegin + N,
+                                                 d_filteredZipBegin,
+                                                 AboveThreshold(threshold));
+        int  numFiltered = static_cast<int>(thrust::get<0>(d_filteredZipEnd.get_iterator_tuple()) - d_filteredScore_);
+
+        if (numFiltered < numToKeep)
+        {
+            // Sampling threshold came out too strict (rare); fall back to
+            // an exact full sort to guarantee numToKeep survivors.
+            thrust::sort_by_key(thrust::cuda::par(thrustAllocator_),
+                                d_score_,
+                                d_score_ + N,
+                                d_index_,
+                                thrust::greater<float>());
+            return;
+        }
+
+        // 3) Sort only the (much smaller) filtered set, and copy the top
+        //    numToKeep back to the front of d_score_/d_index_.
+        thrust::sort_by_key(thrust::cuda::par(thrustAllocator_),
+                            d_filteredScore_,
+                            d_filteredScore_ + numFiltered,
+                            d_filteredIndex_,
+                            thrust::greater<float>());
+        CHECK_CUDA(cudaMemcpy(d_score_, d_filteredScore_, numToKeep * sizeof(float), cudaMemcpyDeviceToDevice));
+        CHECK_CUDA(cudaMemcpy(d_index_, d_filteredIndex_, numToKeep * sizeof(int), cudaMemcpyDeviceToDevice));
+    }
+
     int S_, T_, D_, maxW_;
+
+    // Top-k strategy switch: N = numQueries * S (see sortTopK()). Once the
+    // beam reaches width W, N == W * S every layer; for the configs we
+    // care about (W in the thousands, S in the thousands+) that's tens of
+    // millions, where sampling-based top-k meaningfully beats a full sort
+    // (see topk/log.txt). Small N (e.g. layer 0, where N == S) stays exact.
+    static constexpr long long kSamplingThreshold_ = 2'000'000;
+    static constexpr int       kNumToSample_        = 10000;
+    static constexpr float     kOverSamplingRatio_   = 1.0f;
 
     float* d_emb_           = nullptr;
     float* d_h_             = nullptr;
@@ -392,6 +535,10 @@ private:
     float* d_embSumB_       = nullptr;
     int*   d_histA_         = nullptr;
     int*   d_histB_         = nullptr;
+    float* d_filteredScore_ = nullptr;
+    int*   d_filteredIndex_ = nullptr;
+    int*   d_randomIndices_ = nullptr;
+    float* d_sampledScores_ = nullptr;
 
     std::vector<float> v_topScore_;
     std::vector<int>   v_hist_;
