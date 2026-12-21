@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <iostream>
 #include <random>
 #include <stdexcept>
@@ -98,9 +99,12 @@ bool matchesBruteForce(const std::vector<Beam>& v_beam, const std::vector<float>
 
 void printBeams(const std::string& label, const std::vector<Beam>& v_beam, float timeMs)
 {
-    std::cout << "\nTop " << v_beam.size() << " semantic IDs (" << label << " took " << timeMs << " ms):" << std::endl;
-    for (const Beam& beam : v_beam)
+    int numToPrint = std::min(static_cast<int>(v_beam.size()), 10);
+    std::cout << "\nTop " << numToPrint << " of " << v_beam.size() << " semantic IDs (" << label << " took " << timeMs
+               << " ms):" << std::endl;
+    for (int i = 0; i < numToPrint; i++)
     {
+        const Beam& beam = v_beam[i];
         std::cout << "  score=" << beam.score << "  codes=<";
         for (size_t t = 0; t < beam.v_codeIdx.size(); t++)
         {
