@@ -27,20 +27,20 @@ Experiment: an "LLM-less decoder" for generative retrieval (GR).
 
 ## GPU implementations
 
-For GPU implementations, we will do it variant by variant, so that we can learn how each one improvs on one
-specific thing over the previous one:
+We iterate on the GPU implementation in place: each improvement replaces the
+previous one in the code (only the current best version is kept in the
+repo), rather than keeping every past variant around.
 
-- **v1 — mat-mat-mul**: all surviving beams' queries for a layer are
-  aggregated into a single mat-mat-mul, instead of one vec-mat-mul per
-  beam. E.g. for the first layer, if we select `a0, a1`, we do
-  `[a0, a1] * [b0, ..., bS]` as one mat-mat-mul (not two separate
-  vec-mat-muls).
-- **v2 — batching**: batch across requests. E.g. with batch size 2, do
+Current implementation (`method_decoder_gpu_v0.cuh`) includes:
+- **mat-mat-mul**: all surviving beams' queries for a layer are aggregated
+  into a single mat-mat-mul, instead of one vec-mat-mul per beam. E.g. for
+  the first layer, if we select `a0, a1`, we do `[a0, a1] * [b0, ..., bS]`
+  as one mat-mat-mul (not two separate vec-mat-muls).
+- **GPU top-k**: top-k selection uses `thrust::sort_by_key` on the GPU
+  (sort candidates by score, then take the first `W`), instead of copying
+  all candidates back to the host and sorting there.
+
+Planned future improvement:
+- **batching**: batch across requests. E.g. with batch size 2, do
   `[h1, h2] * [a0, ..., aS]` in the first layer instead of processing `h1`
   and `h2` separately.
-- **v3 — top-k improvement**: replace the naive top-k with `thrust::sort`
-  (sort candidates by score, then take the first `W`).
-
-Currently only **v3** is implemented (it includes the v1 mat-mat-mul
-improvement plus the v3 top-k improvement); v2 (batching) is still planned.
-Earlier variants' code is not kept around once superseded by a later one.

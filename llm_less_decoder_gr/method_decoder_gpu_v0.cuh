@@ -1,26 +1,25 @@
 #pragma once
 
 // -----------------------------------------------------------------------------
-// GPU decoder, v3.
+// GPU decoder, v0.
 //
-// v3 builds on v1 (single mat-mat-mul per layer) and fixes the remaining
-// host-side bottleneck: v1 copied the *entire* [numQueries x S] score matrix
-// back to the host and did a plain std::sort over all of it (up to W * S
-// candidates) to find the top W. For large W/S that sort dominates runtime.
-//
-// v3 instead does the top-k entirely on the GPU with thrust::sort_by_key:
+// This is the current (and only) GPU implementation. It does one
+// mat-mat-mul per layer -- all surviving beams' queries are stacked into a
+// [numQueries x D] matrix and multiplied against the [S x D] embedding
+// matrix in a single kernel launch -- and does the top-k entirely on the
+// GPU with thrust::sort_by_key:
 //   - keys   = scores (one per (query, candidate code) pair)
 //   - values = flat index = query * S + codeIdx
 // sorted descending, and only the top W (key, value) pairs are copied back
 // to the host. The rest of the beam bookkeeping (building full Beam state
-// for the W survivors) stays on the host, same as v1.
+// for the W survivors) stays on the host.
 //
 // To avoid thrust internally cudaMalloc'ing scratch space on every sort
 // call, we use a StaticThrustAllocator (see util.cuh) that reserves one
 // device buffer up front and reuses it across all layers.
 //
-// (v2 -- batching across requests -- is skipped for now; this file focuses
-// on the top-k/sort improvement instead, per the roadmap in README.md.)
+// (Batching across requests is a planned future improvement; see
+// README.md.)
 // -----------------------------------------------------------------------------
 
 #include <algorithm>
@@ -42,12 +41,12 @@ namespace llm_less_decoder_gr
 
 // [numQueries x D] times [S x D]^T -> [numQueries x S] scores.
 // Naive: one thread per (query, candidate code) pair, each thread loops over D.
-__global__ void kn_matMatMulV3(const float* d_query,
-                               const float* d_embMatrix,
-                               int          numQueries,
-                               int          S,
-                               int          D,
-                               float*       d_score)
+__global__ void kn_matMatMul(const float* d_query,
+                             const float* d_embMatrix,
+                             int          numQueries,
+                             int          S,
+                             int          D,
+                             float*       d_score)
 {
     int x = blockIdx.x * blockDim.x + threadIdx.x; // candidate code index
     int q = blockIdx.y * blockDim.y + threadIdx.y; // query (beam) index
@@ -86,7 +85,7 @@ inline void sortByScoreDesc(StaticThrustAllocator& allocator, float* d_score, in
     }
 }
 
-inline std::vector<Beam> decodeGpuV3(const std::vector<float>& v_emb,
+inline std::vector<Beam> decodeGpuV0(const std::vector<float>& v_emb,
                                      const std::vector<float>& h,
                                      int                       S,
                                      int                       T,
@@ -173,12 +172,12 @@ inline std::vector<Beam> decodeGpuV3(const std::vector<float>& v_emb,
         dim3 threadsPerBlock(32, 8);
         dim3 numBlocks((S + threadsPerBlock.x - 1) / threadsPerBlock.x,
                        (numQueries + threadsPerBlock.y - 1) / threadsPerBlock.y);
-        kn_matMatMulV3<<<numBlocks, threadsPerBlock>>>(d_query,
-                                                       d_emb + static_cast<size_t>(layer) * S * D,
-                                                       numQueries,
-                                                       S,
-                                                       D,
-                                                       d_score);
+        kn_matMatMul<<<numBlocks, threadsPerBlock>>>(d_query,
+                                                     d_emb + static_cast<size_t>(layer) * S * D,
+                                                     numQueries,
+                                                     S,
+                                                     D,
+                                                     d_score);
         CHECK_CUDA(cudaGetLastError());
 
         // Turn per-(query, code) raw match scores into cumulative beam
