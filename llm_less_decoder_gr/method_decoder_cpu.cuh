@@ -47,6 +47,19 @@ struct Beam
     std::vector<float> v_embSum; // elementwise sum of chosen embeddings so far (dim D)
 };
 
+// A lightweight (beam, candidate-code) pairing considered at one layer,
+// before we know which ones survive. We deliberately do NOT carry a full
+// D-dim embedding/state here: with W surviving beams and S candidate codes
+// per layer, there are W * S of these per layer, so keeping them tiny (a
+// couple of ints and a float) matters -- only the W survivors ever get a
+// full Beam (with its D-dim v_embSum) built for them.
+struct Candidate
+{
+    int   parentBeamIdx = -1; // index into the previous v_beam, or -1 at layer 0
+    int   codeIdx        = 0;
+    float score          = 0.f;
+};
+
 inline float dot(const std::vector<float>& a, const std::vector<float>& b, int D)
 {
     float s = 0.f;
@@ -75,6 +88,32 @@ inline const float* getEmb(const std::vector<float>& v_emb, int S, int T, int D,
     return v_emb.data() + (static_cast<size_t>(layer) * S + codeIdx) * D;
 }
 
+// Builds a full Beam for a surviving candidate: appends its code index to
+// its parent's code sequence, and updates the running embedding sum. Only
+// called for the W candidates that actually survive top-k at a layer.
+inline Beam buildBeam(const std::vector<Beam>& v_prevBeam, const Candidate& cand, const float* emb, int D)
+{
+    Beam beam;
+    if (cand.parentBeamIdx < 0)
+    {
+        beam.v_codeIdx = {cand.codeIdx};
+        beam.v_embSum.assign(emb, emb + D);
+    }
+    else
+    {
+        const Beam& parent = v_prevBeam[cand.parentBeamIdx];
+        beam.v_codeIdx      = parent.v_codeIdx;
+        beam.v_codeIdx.push_back(cand.codeIdx);
+        beam.v_embSum = parent.v_embSum;
+        for (int d = 0; d < D; d++)
+        {
+            beam.v_embSum[d] += emb[d];
+        }
+    }
+    beam.score = cand.score;
+    return beam;
+}
+
 // Runs the full T-layer beam search decode for a single request (single h).
 //
 // v_emb: flat S x T x D embedding table (layer-major: layer, then code, then dim)
@@ -99,7 +138,7 @@ inline std::vector<Beam> decodeCpu(const std::vector<float>& v_emb,
 
     for (int layer = 0; layer < T; layer++)
     {
-        std::vector<Beam> v_candidate;
+        std::vector<Candidate> v_candidate;
 
         if (layer == 0)
         {
@@ -107,11 +146,11 @@ inline std::vector<Beam> decodeCpu(const std::vector<float>& v_emb,
             for (int x = 0; x < S; x++)
             {
                 const float* emb = getEmb(v_emb, S, T, D, layer, x);
-                Beam         cand;
-                cand.v_codeIdx = { x };
-                cand.score     = dotRaw(h.data(), emb, D);
-                cand.v_embSum.assign(emb, emb + D);
-                v_candidate.push_back(std::move(cand));
+                Candidate    cand;
+                cand.parentBeamIdx = -1;
+                cand.codeIdx       = x;
+                cand.score         = dotRaw(h.data(), emb, D);
+                v_candidate.push_back(cand);
             }
         }
         else
@@ -122,23 +161,19 @@ inline std::vector<Beam> decodeCpu(const std::vector<float>& v_emb,
             // The second term is exactly dot(beam.v_embSum, code_t_emb)
             // since v_embSum is the elementwise sum of all previously chosen
             // embeddings.
-            for (const Beam& beam : v_beam)
+            for (int parentBeamIdx = 0; parentBeamIdx < static_cast<int>(v_beam.size()); parentBeamIdx++)
             {
+                const Beam& beam = v_beam[parentBeamIdx];
                 for (int x = 0; x < S; x++)
                 {
                     const float* emb          = getEmb(v_emb, S, T, D, layer, x);
                     float        newTermScore = dotRaw(h.data(), emb, D) + dotRaw(beam.v_embSum.data(), emb, D);
 
-                    Beam cand;
-                    cand.v_codeIdx = beam.v_codeIdx;
-                    cand.v_codeIdx.push_back(x);
-                    cand.score    = beam.score + newTermScore;
-                    cand.v_embSum = beam.v_embSum;
-                    for (int d = 0; d < D; d++)
-                    {
-                        cand.v_embSum[d] += emb[d];
-                    }
-                    v_candidate.push_back(std::move(cand));
+                    Candidate cand;
+                    cand.parentBeamIdx = parentBeamIdx;
+                    cand.codeIdx       = x;
+                    cand.score         = beam.score + newTermScore;
+                    v_candidate.push_back(cand);
                 }
             }
         }
@@ -148,11 +183,20 @@ inline std::vector<Beam> decodeCpu(const std::vector<float>& v_emb,
         // the first W. Ties broken arbitrarily (whatever std::sort gives us).
         std::sort(v_candidate.begin(),
                   v_candidate.end(),
-                  [](const Beam& a, const Beam& b) { return a.score > b.score; });
+                  [](const Candidate& a, const Candidate& b) { return a.score > b.score; });
         int numToKeep = std::min(W, static_cast<int>(v_candidate.size()));
         v_candidate.resize(numToKeep);
 
-        v_beam = std::move(v_candidate);
+        // Only now (for the W survivors) do we build the full Beam state
+        // (code sequence + D-dim embedding sum).
+        std::vector<Beam> v_nextBeam;
+        v_nextBeam.reserve(v_candidate.size());
+        for (const Candidate& cand : v_candidate)
+        {
+            const float* emb = getEmb(v_emb, S, T, D, layer, cand.codeIdx);
+            v_nextBeam.push_back(buildBeam(v_beam, cand, emb, D));
+        }
+        v_beam = std::move(v_nextBeam);
     }
 
     return v_beam;

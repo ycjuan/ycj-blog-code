@@ -14,17 +14,19 @@
 //   - v2 will batch across requests.
 //   - v3 will replace the naive top-k with thrust::sort.
 //
-// So in v0: for B_prev surviving beams, we issue B_prev separate kernel
+// So in v0: for W_prev surviving beams, we issue W_prev separate kernel
 // launches, each computing one query vector against the S x D embedding
 // matrix for the current layer (a single vec-mat-mul). Top-k / beam
-// maintenance stays on the host, same logic as the CPU version.
+// maintenance stays on the host, same logic as the CPU version (see
+// method_decoder_cpu.cuh's Candidate/buildBeam for why we don't build a
+// full D-dim Beam for every candidate before pruning).
 // -----------------------------------------------------------------------------
 
 #include <algorithm>
 #include <cassert>
 #include <vector>
 
-#include "method_decoder_cpu.cuh" // reuses Beam, getEmb
+#include "method_decoder_cpu.cuh" // reuses Beam, Candidate, buildBeam, getEmb
 #include "util.cuh"
 
 namespace llm_less_decoder_gr
@@ -74,8 +76,8 @@ inline std::vector<Beam> decodeGpuV0(const std::vector<float>& v_emb,
 
     for (int layer = 0; layer < T; layer++)
     {
-        std::vector<Beam> v_candidate;
-        const float*      embMatrixHost = v_emb.data() + static_cast<size_t>(layer) * S * D;
+        std::vector<Candidate> v_candidate;
+        const float*           embMatrixHost = v_emb.data() + static_cast<size_t>(layer) * S * D;
 
         if (layer == 0)
         {
@@ -91,19 +93,19 @@ inline std::vector<Beam> decodeGpuV0(const std::vector<float>& v_emb,
 
             for (int x = 0; x < S; x++)
             {
-                const float* emb = embMatrixHost + static_cast<size_t>(x) * D;
-                Beam         cand;
-                cand.v_codeIdx = { x };
-                cand.score     = v_score[x];
-                cand.v_embSum.assign(emb, emb + D);
-                v_candidate.push_back(std::move(cand));
+                Candidate cand;
+                cand.parentBeamIdx = -1;
+                cand.codeIdx       = x;
+                cand.score         = v_score[x];
+                v_candidate.push_back(cand);
             }
         }
         else
         {
             std::vector<float> v_query(D);
-            for (const Beam& beam : v_beam)
+            for (int parentBeamIdx = 0; parentBeamIdx < static_cast<int>(v_beam.size()); parentBeamIdx++)
             {
+                const Beam& beam = v_beam[parentBeamIdx];
                 // query = h + embSum (elementwise), so that query . emb_x =
                 // h.emb_x + embSum.emb_x in one vec-mat-mul.
                 for (int d = 0; d < D; d++)
@@ -121,28 +123,31 @@ inline std::vector<Beam> decodeGpuV0(const std::vector<float>& v_emb,
 
                 for (int x = 0; x < S; x++)
                 {
-                    const float* emb = embMatrixHost + static_cast<size_t>(x) * D;
-                    Beam         cand;
-                    cand.v_codeIdx = beam.v_codeIdx;
-                    cand.v_codeIdx.push_back(x);
-                    cand.score    = beam.score + v_score[x];
-                    cand.v_embSum = beam.v_embSum;
-                    for (int d = 0; d < D; d++)
-                    {
-                        cand.v_embSum[d] += emb[d];
-                    }
-                    v_candidate.push_back(std::move(cand));
+                    Candidate cand;
+                    cand.parentBeamIdx = parentBeamIdx;
+                    cand.codeIdx       = x;
+                    cand.score         = beam.score + v_score[x];
+                    v_candidate.push_back(cand);
                 }
             }
         }
 
         std::sort(v_candidate.begin(),
                   v_candidate.end(),
-                  [](const Beam& a, const Beam& b) { return a.score > b.score; });
+                  [](const Candidate& a, const Candidate& b) { return a.score > b.score; });
         int numToKeep = std::min(W, static_cast<int>(v_candidate.size()));
         v_candidate.resize(numToKeep);
 
-        v_beam = std::move(v_candidate);
+        // Only now (for the W survivors) do we build the full Beam state
+        // (code sequence + D-dim embedding sum).
+        std::vector<Beam> v_nextBeam;
+        v_nextBeam.reserve(v_candidate.size());
+        for (const Candidate& cand : v_candidate)
+        {
+            const float* emb = embMatrixHost + static_cast<size_t>(cand.codeIdx) * D;
+            v_nextBeam.push_back(buildBeam(v_beam, cand, emb, D));
+        }
+        v_beam = std::move(v_nextBeam);
     }
 
     CHECK_CUDA(cudaFree(d_emb));
