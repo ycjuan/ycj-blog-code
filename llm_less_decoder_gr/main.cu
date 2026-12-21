@@ -4,6 +4,8 @@
 #include <memory>
 #include <random>
 #include <stdexcept>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include <cuda_bf16.h>
@@ -36,7 +38,6 @@ struct Options
     bool runCpu        = true;
     bool runGpu        = true;
     bool runBruteForce = true;
-    bool usePrecompute = false;
 };
 
 Options parseArgs(int argc, char** argv)
@@ -81,10 +82,6 @@ Options parseArgs(int argc, char** argv)
         else if (arg == "--runBruteForce")
         {
             opt.runBruteForce = std::stoi(val) != 0;
-        }
-        else if (arg == "--usePrecompute")
-        {
-            opt.usePrecompute = std::stoi(val) != 0;
         }
         else
         {
@@ -227,14 +224,24 @@ int main(int argc, char** argv)
                   << (matchesBruteForce(v_beamExact, v_bruteScore) ? "PASS" : "FAIL") << std::endl;
     }
 
+    // All GPU scoring methods to run and compare, side by side, in this
+    // same invocation: (usePrecomputedPairDot, label).
+    const std::vector<std::pair<bool, std::string>> v_gpuMethod = {
+        {false, "decodeGpuV0 (recompute)"},
+        {true, "decodeGpuV0 (precompute)"},
+    };
+
     if (opt.runGpu && haveBruteScore)
     {
-        timer.tic();
-        std::vector<Beam> v_beamExact = gpuDecoder->decode(h, WExact, /*printBreakdown=*/true, opt.usePrecompute);
-        float             timeMsExact = timer.tocMs();
-        std::cout << "decodeGpuV0 (exact, W=S^(T-1)) took " << timeMsExact << " ms" << std::endl;
-        std::cout << "decodeGpuV0 exact-beam vs brute-force match: "
-                  << (matchesBruteForce(v_beamExact, v_bruteScore) ? "PASS" : "FAIL") << std::endl;
+        for (const auto& [usePrecompute, label] : v_gpuMethod)
+        {
+            timer.tic();
+            std::vector<Beam> v_beamExact = gpuDecoder->decode(h, WExact, /*printBreakdown=*/true, usePrecompute);
+            float             timeMsExact = timer.tocMs();
+            std::cout << label << " (exact, W=S^(T-1)) took " << timeMsExact << " ms" << std::endl;
+            std::cout << label << " exact-beam vs brute-force match: "
+                      << (matchesBruteForce(v_beamExact, v_bruteScore) ? "PASS" : "FAIL") << std::endl;
+        }
     }
 
     // --------------
@@ -249,28 +256,31 @@ int main(int argc, char** argv)
 
     if (opt.runGpu)
     {
-        int                trials = std::max(opt.trials, 1);
-        std::vector<float> v_timeMs;
-        v_timeMs.reserve(trials);
-        std::vector<Beam> v_beam;
-        for (int trial = 0; trial < trials; trial++)
+        for (const auto& [usePrecompute, label] : v_gpuMethod)
         {
-            timer.tic();
-            // Only print the per-segment breakdown on the last trial, to
-            // avoid spamming output when benchmarking many trials.
-            v_beam       = gpuDecoder->decode(h, opt.W, /*printBreakdown=*/trial == trials - 1, opt.usePrecompute);
-            float timeMs = timer.tocMs();
-            v_timeMs.push_back(timeMs);
-        }
-        if (trials == 1)
-        {
-            printBeams("decodeGpuV0", v_beam, v_timeMs[0]);
-        }
-        else
-        {
-            float p95 = computeP95(v_timeMs);
-            std::cout << "decodeGpuV0 ran " << trials << " trials, p95 = " << p95 << " ms" << std::endl;
-            printBeams("decodeGpuV0", v_beam, v_timeMs.back());
+            int                trials = std::max(opt.trials, 1);
+            std::vector<float> v_timeMs;
+            v_timeMs.reserve(trials);
+            std::vector<Beam> v_beam;
+            for (int trial = 0; trial < trials; trial++)
+            {
+                timer.tic();
+                // Only print the per-segment breakdown on the last trial, to
+                // avoid spamming output when benchmarking many trials.
+                v_beam       = gpuDecoder->decode(h, opt.W, /*printBreakdown=*/trial == trials - 1, usePrecompute);
+                float timeMs = timer.tocMs();
+                v_timeMs.push_back(timeMs);
+            }
+            if (trials == 1)
+            {
+                printBeams(label, v_beam, v_timeMs[0]);
+            }
+            else
+            {
+                float p95 = computeP95(v_timeMs);
+                std::cout << label << " ran " << trials << " trials, p95 = " << p95 << " ms" << std::endl;
+                printBeams(label, v_beam, v_timeMs.back());
+            }
         }
     }
 
