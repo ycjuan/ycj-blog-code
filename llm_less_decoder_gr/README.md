@@ -41,6 +41,6 @@ specific thing over the previous one:
 - **v3 — top-k improvement**: replace the naive top-k with `thrust::sort`
   (sort candidates by score, then take the first `W`).
 
-Currently we only implement **v1**, the rest are planned for the upcoming PRs.
-(There's no plain vec-mat-mul variant — it was dropped for being too
-slow to be worth shipping even as a baseline.)
+Currently only **v3** is implemented (it includes the v1 mat-mat-mul
+improvement plus the v3 top-k improvement); v2 (batching) is still planned.
+Earlier variants' code is not kept around once superseded by a later one.
